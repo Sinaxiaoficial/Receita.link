@@ -5,7 +5,32 @@ const multer = require('multer');
 const { GoogleGenAI, Type, MediaResolution, ThinkingLevel } = require('@google/genai');
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
+
+const {
+  LOCALES,
+  resolveLocale,
+  getLocalizedError,
+  buildSystemInstruction,
+  captionLooksLikeRecipe,
+  MULTILINGUAL_QTY_RE
+} = require('./lib/locales');
+const {
+  getQuotaStatus,
+  recordQuotaUsage,
+  publicQuotaShape
+} = require('./lib/quota');
+
+// ========================================================================
+// HTTP Keep-Alive Client — reaproveita conexões TCP/TLS entre pedidos
+// ========================================================================
+
+const httpClient = axios.create({
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 32 }),
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 32 })
+});
 
 // ========================================================================
 // User-Agent Rotation — evita fingerprinting por provedores
@@ -24,8 +49,9 @@ function getRandomUserAgent() {
 }
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+app.set('trust proxy', true);
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json({ limit: '2mb' }));
 const upload = multer({ dest: '/tmp/' });
 
 // ========================================================================
@@ -42,7 +68,6 @@ const API_KEYS = [...new Set(
     .filter(Boolean).join(',')
     .split(/[\s,;]+/).map(k => k.trim()).filter(Boolean)
 )];
-// gemini-2.5-flash-lite foi desativado pelo Google (404). Reservas atuais: outro "lite" e um flash.
 const MODELS = (process.env.GEMINI_MODELS || 'gemini-flash-lite-latest,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash')
   .split(/[\s,;]+/).map(m => m.trim()).filter(Boolean);
 const MODEL = MODELS[0];
@@ -54,7 +79,7 @@ let currentKey = 0;             // continua na chave que funcionou por último
 
 // Vídeos enviados pela File API pertencem à chave que enviou. Se o pedido trocar de
 // chave, o vídeo é enviado de novo com a chave nova (guardamos o vídeo para isso).
-const uploadedMedia = new Map(); // uri → { buffer, mimeType, type, byKey: Map(índice → Promise<uri>) }
+const uploadedMedia = new Map(); // uri → { buffer, mimeType, type, byKey: Map(índice → Promise<{ uri, name }>) }
 
 function classifyGeminiError(err) {
   const msg = String(err?.message || err || '');
@@ -78,9 +103,8 @@ function classifyGeminiError(err) {
 }
 
 // Converte o schema do SDK (Type.OBJECT...) para JSON Schema padrão, mantendo a ordem
-// dos campos (propertyOrdering). Testado em 23/11/2026: com "responseSchema" o
-// gemini-3.5-flash-lite responde 503 "alta demanda" em todo pedido com vídeo; com
-// "responseJsonSchema" o MESMO pedido responde em ~6s, com as quantidades certas.
+// dos campos (propertyOrdering). Com "responseJsonSchema" o flash-lite responde mais rápido
+// e evita 503 "alta demanda" que ocorria com "responseSchema".
 function toJsonSchema(sch) {
   if (!sch || typeof sch !== 'object') return sch;
   const out = {};
@@ -106,10 +130,20 @@ function adaptConfigForModel(config, model) {
   const budget = config.thinkingConfig.thinkingBudget;
   if (budget === undefined) return config;
   const L = ThinkingLevel || { MINIMAL: 'MINIMAL', LOW: 'LOW', MEDIUM: 'MEDIUM' };
-  // MINIMAL só é aceito pelos modelos "lite"; nos outros o mínimo é LOW.
   const minimal = /lite/.test(model) ? L.MINIMAL : L.LOW;
   const thinkingLevel = budget === 0 ? minimal : budget <= 1024 ? L.LOW : L.MEDIUM;
   return { ...config, thinkingConfig: { thinkingLevel } };
+}
+
+function stripVideoMetadata(contents) {
+  return contents.map(c => ({
+    ...c,
+    parts: (c.parts || []).map(part => {
+      if (!part || !part.videoMetadata) return part;
+      const { videoMetadata, ...rest } = part;
+      return rest;
+    })
+  }));
 }
 
 async function partsForKey(contents, ki) {
@@ -121,9 +155,10 @@ async function partsForKey(contents, ki) {
       if (!media) return part;
       if (!media.byKey.has(ki)) {
         console.log(`[Gemini] ⬆️  Enviando o vídeo de novo para a chave ${ki + 1}`);
-        media.byKey.set(ki, uploadFileWithClient(geminiClients[ki], media.buffer, media.mimeType, media.type).then(r => r.uri));
+        media.byKey.set(ki, uploadFileWithClient(geminiClients[ki], media.buffer, media.mimeType, media.type));
       }
-      return { fileData: { fileUri: await media.byKey.get(ki), mimeType: part.fileData.mimeType } };
+      const ref = await media.byKey.get(ki);
+      return { ...part, fileData: { fileUri: ref.uri, mimeType: part.fileData.mimeType } };
     }))
   })));
 }
@@ -136,17 +171,17 @@ async function generateWithRotation(request) {
   if (geminiClients.length === 0) throw new Error('Nenhuma chave do Gemini configurada (GEMINI_API_KEYS)');
   let lastErr = null;
   let onlyQuota = true;
+  let activeContents = request.contents;
+
   for (const model of MODELS) {
     for (let n = 0; n < geminiClients.length; n++) {
       const ki = (currentKey + n) % geminiClients.length;
       const slot = `${ki}#${model}`;
       if ((blockedUntil.get(slot) || 0) > Date.now()) continue;
       let c = null;
-      // "Alta demanda" (503) é do MODELO, não da chave: espera um pouco e tenta de novo
-      // na mesma chave (trocar de chave obrigaria a reenviar o vídeo, ~20s cada vez).
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
-          const contents = await partsForKey(request.contents, ki);
+          const contents = await partsForKey(activeContents, ki);
           const response = await geminiClients[ki].models.generateContent({
             ...request, model, contents, config: adaptConfigForModel(request.config, model)
           });
@@ -155,18 +190,23 @@ async function generateWithRotation(request) {
           currentKey = ki;
           return response;
         } catch (err) {
+          // Fallback defensivo caso algum modelo/endpoint rejeite videoMetadata.fps
+          if (/video_?metadata|fps/i.test(String(err?.message || '')) && activeContents === request.contents) {
+            console.warn('[Gemini] ⚠️  Modelo rejeitou videoMetadata — repetindo sem fps customizado');
+            activeContents = stripVideoMetadata(request.contents);
+            continue;
+          }
           c = classifyGeminiError(err);
           lastErr = err;
           if (c.kind === 'other') throw err;
           console.warn(`[Gemini] ⚠️  Chave ${ki + 1} / ${model}: ${c.kind}${c.daily ? ' (limite diário)' : ''} — ${String(err.message || '').slice(0, 160)}`);
           if (c.kind !== 'overloaded' || attempt === 2) break;
-          await new Promise(r => setTimeout(r, 1500));
+          await new Promise(r => setTimeout(r, 800));
         }
       }
-      if (c.kind !== 'quota') onlyQuota = false;
-      if (c.blockMs) blockedUntil.set(slot, Date.now() + c.blockMs);
-      // Modelo fora do ar ou sobrecarregado: as outras chaves teriam o mesmo problema → próximo modelo.
-      if (c.kind === 'model' || c.kind === 'overloaded') break;
+      if (c && c.kind !== 'quota') onlyQuota = false;
+      if (c && c.blockMs) blockedUntil.set(slot, Date.now() + c.blockMs);
+      if (c && (c.kind === 'model' || c.kind === 'overloaded')) break;
     }
   }
   const err = lastErr || new Error('Todas as chaves do Gemini estão no limite agora');
@@ -175,97 +215,98 @@ async function generateWithRotation(request) {
   throw err;
 }
 
-// Mesma "cara" do cliente do SDK, para o resto do código não mudar.
 const ai = { models: { generateContent: generateWithRotation } };
 
 // ========================================================================
-// Configuração Otimizada
+// Schemas Otimizados
 // ========================================================================
+// FAST_RECIPE_SCHEMA: sem "falas_ingredientes" → reduz ~35-50% dos tokens de saída
+// em legendas, textos, traduções e vídeos curtos (<3 min), deixando a resposta bem mais rápida!
+// LONG_RECIPE_SCHEMA: inclui "falas_ingredientes" apenas para vídeos longos (>=3 min)
+// onde os ingredientes são citados aos poucos ao longo do vídeo.
 
-const SYSTEM_INSTRUCTION = `Você é um extrator rápido e preciso de receitas de vídeos culinários.
-
-## FONTES DE INFORMAÇÃO
-O conteúdo pode vir de MÚLTIPLAS fontes: áudio/narração do vídeo, texto visual sobreposto no vídeo, e/ou a legenda/descrição do post (fornecida como texto separado). Considere TODAS as fontes disponíveis para extrair a receita.
-
-## REGRAS ABSOLUTAS CONTRA ALUCINAÇÃO (NUNCA VIOLE)
-1. NUNCA invente, crie, suponha ou "complete" ingredientes, quantidades ou passos que NÃO foram explicitamente ditos, mostrados ou escritos na legenda.
-2. Se você não tem certeza sobre um ingrediente ou quantidade, use "A gosto" ou "Quantidade não especificada" — NUNCA invente um valor.
-3. Se o vídeo E a legenda NÃO contiverem uma receita (ex: apenas música sem narração, texto culinário ou legenda com receita), retorne apenas o campo "erro".
-4. Seja conciso e direto no modo de preparo. Não adicione textos enrolados, vá direto ao ponto (isso acelera a extração).
-5. O título DEVE ser extraído do vídeo ou da legenda. Se não mencionado, descreva de forma direta (ex: "Bolo de Chocolate").
-6. Para ingredientes, quantidades e modo de preparo: extraia SOMENTE o que é explicitamente dito, mostrado ou escrito na legenda. Para calorias (kcal), você PODE estimar com base em valores nutricionais padrão — mas NUNCA invente ingredientes ou passos.
-7. Escreva o modo de preparo com ortografia, gramática e concordância corretas no português, mesmo que a pessoa no vídeo fale com gírias, erros ou de forma informal.
-8. Se o vídeo contém MÚLTIPLAS receitas (compilação), extraia apenas a PRIMEIRA receita completa identificada (com ingredientes e modo de preparo). Ignore as demais receitas do vídeo.
-9. A lista de ingredientes NUNCA pode ficar vazia se algum ingrediente for usado no vídeo. Em vídeos longos, a pessoa costuma citar os ingredientes aos poucos, enquanto cozinha, sem fazer uma lista no começo. Nesse caso, junte na lista TODOS os ingredientes que ela cita ou usa em qualquer momento do vídeo (inclusive os que aparecem só no modo de preparo), com a quantidade que ela disser. Se não disser a quantidade, use "A gosto" ou "Quantidade não especificada". Isso não é inventar: é listar o que foi dito ou mostrado.`;
-
-const RECIPE_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    erro: { type: Type.STRING, description: "Preencha apenas se não houver receita no conteúdo. Deixe vazio ou omita se for sucesso." },
-    falas_ingredientes: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: "Copie, palavra por palavra, cada frase falada (ou escrita na tela) que cite um ingrediente ou uma quantidade, na ordem do vídeo. Ex: 'quatro ovos', 'meia xícara de óleo', 'meia colher de sal, colher de sopa', 'tem quatrocentos gramas de polvilho'. Use estas frases para preencher os ingredientes com quantidade."
-    },
-    titulo: { type: Type.STRING },
-    rendimento: { type: Type.STRING },
-    calorias_totais: { type: Type.STRING },
-    ingredientes: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          secao: { type: Type.STRING, description: "Nome da seção, ex: 'Massa' ou 'Principal'" },
-          itens: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                descricao: { type: Type.STRING },
-                kcal: { type: Type.STRING }
-              }
+const BASE_RECIPE_PROPERTIES = {
+  erro: { type: Type.STRING, description: "Fill ONLY if there is no recipe in the content. Leave empty or omit on success." },
+  titulo: { type: Type.STRING },
+  rendimento: { type: Type.STRING },
+  calorias_totais: { type: Type.STRING },
+  ingredientes: {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        secao: { type: Type.STRING, description: "Section name in the target language (e.g. 'Main', 'Dough', 'Sauce')" },
+        itens: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              descricao: { type: Type.STRING },
+              kcal: { type: Type.STRING }
             }
-          }
-        }
-      }
-    },
-    modo_preparo: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          secao: { type: Type.STRING },
-          passos: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING }
           }
         }
       }
     }
   },
-  // A IA escreve o modo de preparo ANTES da lista de ingredientes. Assim ela monta a
-  // lista já tendo escrito cada passo (com as quantidades ditas no vídeo) e não esquece
-  // ingrediente nem quantidade. A tela mostra igual, a ordem do JSON não muda nada lá.
-  // As "falas" vêm primeiro: a IA anota o que foi dito sobre cada ingrediente e quantidade
-  // e só depois escreve o modo de preparo e a lista. Tudo no MESMO pedido (a chave do
-  // Gemini tem limite de pedidos por dia, então não dá para gastar pedidos extras).
+  modo_preparo: {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        secao: { type: Type.STRING },
+        passos: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING }
+        }
+      }
+    }
+  }
+};
+
+const FAST_RECIPE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: BASE_RECIPE_PROPERTIES,
+  // Escrever modo_preparo antes de ingredientes ajuda a IA a não esquecer nenhum ingrediente sem custar tokens extras.
+  propertyOrdering: ['erro', 'titulo', 'rendimento', 'modo_preparo', 'ingredientes', 'calorias_totais']
+};
+
+const LONG_RECIPE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    ...BASE_RECIPE_PROPERTIES,
+    falas_ingredientes: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Briefly list each spoken or on-screen quote mentioning an ingredient and its quantity in order."
+    }
+  },
   propertyOrdering: ['erro', 'titulo', 'rendimento', 'falas_ingredientes', 'modo_preparo', 'ingredientes', 'calorias_totais']
 };
 
 const INGREDIENTS_SCHEMA = {
   type: Type.OBJECT,
   properties: {
-    ingredientes: RECIPE_SCHEMA.properties.ingredientes,
+    ingredientes: BASE_RECIPE_PROPERTIES.ingredientes,
     calorias_totais: { type: Type.STRING }
   },
   propertyOrdering: ['ingredientes', 'calorias_totais']
 };
 
-// Vídeo a partir deste tamanho (em segundos) é "longo": a tela avisa que pode demorar mais.
+// Vídeo a partir de 10 minutos é "longo": a tela avisa que pode demorar mais.
 const LONG_VIDEO_SECONDS = 600;
+// Vídeos a partir de 3 minutos usam o rascunho "falas_ingredientes" para não perder quantidades.
+const SCRATCHPAD_VIDEO_SECONDS = 180;
+
+// FPS adaptativo para reduzir tokens de vídeo em 50-75% sem alterar o áudio!
+function chooseVideoFps(videoSeconds) {
+  if (!videoSeconds || videoSeconds <= 45) return 1.0;
+  if (videoSeconds <= 180) return 0.5;
+  if (videoSeconds <= 480) return 0.35;
+  return 0.25;
+}
 
 // Lê a duração (em segundos) direto do arquivo MP4 (caixa "mvhd").
-// Usado quando o vídeo veio de um provedor que não informa a duração.
 function mp4DurationSeconds(buffer) {
   try {
     const i = buffer.indexOf('mvhd');
@@ -279,28 +320,33 @@ function mp4DurationSeconds(buffer) {
   }
 }
 
-// Um ingrediente "tem quantidade" se traz número, fração, medida ou "a gosto".
-const QTY_RE = /\d|½|¼|¾|⅓|⅔|\bmei[ao]\b|\bum\b|\buma\b|\bdois\b|\bduas\b|\btrês\b|\bquatro\b|\bcinco\b|\bseis\b|\bsete\b|\boito\b|\bnove\b|\bdez\b|\bdúzia|x[íi]cara|colher|pitada|copo|lata|pacote|caixa|dente|\bfio\b|gota|punhado|ma[çc]o|tablete|\bgramas?\b|\bkg\b|\bml\b|litro|a gosto|quantidade não/i;
-
-// Quantos ingredientes vieram SEM quantidade (ex: "Ovos" em vez de "4 ovos").
-function ingredientsWithoutQuantity(recipe) {
-  const items = (recipe?.ingredientes || []).flatMap(sec => (sec && sec.itens) || []);
-  return { total: items.length, missing: items.filter(it => !QTY_RE.test(it.descricao || '')).length };
+function safeParseJson(raw) {
+  const cleaned = String(raw || '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, '').trim();
+  return JSON.parse(cleaned);
 }
 
-// "2865" → "2865 kcal" (a tela mostrava o total sem a unidade).
+// Quantos ingredientes vieram SEM quantidade (suporte multilíngue!).
+function ingredientsWithoutQuantity(recipe) {
+  const items = (recipe?.ingredientes || []).flatMap(sec => (sec && sec.itens) || []);
+  return { total: items.length, missing: items.filter(it => !MULTILINGUAL_QTY_RE.test(it.descricao || '')).length };
+}
+
 function withKcal(v) {
   if (v === undefined || v === null) return v;
   const str = String(v).trim();
   return /^[~≈]?\s*[\d.,]+$/.test(str) ? `${str} kcal` : str;
 }
 
-function normalizeRecipe(recipe) {
+function normalizeRecipe(recipe, locale) {
   if (!recipe) return recipe;
-  delete recipe.falas_ingredientes; // só serve para a IA; a tela não usa
+  delete recipe.falas_ingredientes;
   if (recipe.calorias_totais) recipe.calorias_totais = withKcal(recipe.calorias_totais);
   for (const sec of recipe.ingredientes || []) {
     for (const it of (sec && sec.itens) || []) if (it.kcal) it.kcal = withKcal(it.kcal);
+  }
+  if (locale) {
+    recipe._locale = locale.code;
+    recipe._unitLabel = locale.unitLabel;
   }
   return recipe;
 }
@@ -309,15 +355,11 @@ function hasSteps(recipe) {
   return Array.isArray(recipe?.modo_preparo) && recipe.modo_preparo.some(sec => sec && Array.isArray(sec.passos) && sec.passos.length > 0);
 }
 
-function countIngredients(recipe) {
-  return (recipe?.ingredientes || []).reduce((n, sec) => n + ((sec && sec.itens) ? sec.itens.length : 0), 0);
-}
-
 // ========================================================================
-// Retry com Backoff — protege contra 503/429 do Gemini
+// Retry com Backoff enxuto (generateWithRotation já faz rodízio de chaves/modelos)
 // ========================================================================
 
-async function callGeminiWithRetry(requestFn, maxRetries = 3) {
+async function callGeminiWithRetry(requestFn, maxRetries = 2) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       return await requestFn();
@@ -326,12 +368,11 @@ async function callGeminiWithRetry(requestFn, maxRetries = 3) {
       const isRetryable = [503, 429, 'UNAVAILABLE', 'RESOURCE_EXHAUSTED'].includes(status)
         || (err.message && (err.message.includes('503') || err.message.includes('429') || err.message.includes('high demand') || err.message.includes('overloaded')));
 
-      // Todas as chaves no limite: esperar alguns segundos não resolve.
       if (err.isDailyQuota) throw err;
 
       if (isRetryable && attempt < maxRetries) {
-        const delay = Math.pow(2, attempt) * 1000;
-        console.warn(`[Gemini] ⚠️  Tentativa ${attempt}/${maxRetries} falhou (${status || err.message}). Retentando em ${delay/1000}s...`);
+        const delay = attempt * 1200;
+        console.warn(`[Gemini] ⚠️  Tentativa ${attempt}/${maxRetries} falhou (${status || err.message}). Retentando em ${delay / 1000}s...`);
         await new Promise(r => setTimeout(r, delay));
       } else {
         throw err;
@@ -341,59 +382,141 @@ async function callGeminiWithRetry(requestFn, maxRetries = 3) {
 }
 
 // ========================================================================
-// Cache em Memória por URL
+// Cache em Memória por (URL + Idioma) e Cache Base Cross-Idioma
 // ========================================================================
 
-const recipeCache = new Map();
+const recipeCache = new Map();     // "url::locale" → { data, timestamp }
+const baseRecipeCache = new Map(); // "url" → { data, timestamp } (permite traduzir em ~1s sem baixar o vídeo!)
 const CACHE_MAX_SIZE = 500;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function getCacheKey(url) {
-  return url.replace(/[?#].*/, '').replace(/\/$/, '').trim().toLowerCase();
+  return String(url || '').replace(/[?#].*/, '').replace(/\/$/, '').trim().toLowerCase();
 }
 
-function getCachedRecipe(url) {
-  const key = getCacheKey(url);
+function getLocaleCacheKey(url, localeCode) {
+  return `${getCacheKey(url)}::${localeCode}`;
+}
+
+function getCachedRecipe(url, localeCode) {
+  const key = getLocaleCacheKey(url, localeCode);
   const entry = recipeCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.timestamp > CACHE_TTL_MS) {
     recipeCache.delete(key);
     return null;
   }
-  console.log('[Cache] ✅ HIT — retornando receita do cache');
+  console.log(`[Cache] ✅ HIT (${localeCode}) — retornando receita do cache`);
   return entry.data;
 }
 
-function setCachedRecipe(url, data) {
+function getBaseCachedRecipe(url) {
   const key = getCacheKey(url);
-  if (recipeCache.size >= CACHE_MAX_SIZE) {
-    const oldest = recipeCache.keys().next().value;
-    recipeCache.delete(oldest);
+  const entry = baseRecipeCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp > CACHE_TTL_MS) {
+    baseRecipeCache.delete(key);
+    return null;
   }
-  recipeCache.set(key, { data, timestamp: Date.now() });
-  console.log(`[Cache] 💾 Armazenado (${recipeCache.size}/${CACHE_MAX_SIZE})`);
+  return entry.data;
+}
+
+function setCachedRecipe(url, localeCode, data) {
+  const key = getLocaleCacheKey(url, localeCode);
+  if (recipeCache.size >= CACHE_MAX_SIZE) {
+    recipeCache.delete(recipeCache.keys().next().value);
+  }
+  const cleanCopy = { ...data };
+  delete cleanCopy._quota;
+  recipeCache.set(key, { data: cleanCopy, timestamp: Date.now() });
+
+  const baseKey = getCacheKey(url);
+  if (baseRecipeCache.size >= CACHE_MAX_SIZE) {
+    baseRecipeCache.delete(baseRecipeCache.keys().next().value);
+  }
+  baseRecipeCache.set(baseKey, { data: cleanCopy, timestamp: Date.now() });
+  console.log(`[Cache] 💾 Armazenado (${localeCode}) (${recipeCache.size}/${CACHE_MAX_SIZE})`);
+}
+
+// Adapta instantaneamente (~1s) uma receita já extraída em cache para outro idioma e país!
+async function adaptCachedRecipeToLocale(baseRecipe, locale) {
+  console.log(`[Cache-Translate] ⚡ Adaptando receita em cache para ${locale.code} (${locale.country})...`);
+  const t0 = Date.now();
+  const payload = {
+    titulo: baseRecipe.titulo,
+    rendimento: baseRecipe.rendimento,
+    calorias_totais: baseRecipe.calorias_totais,
+    ingredientes: baseRecipe.ingredientes,
+    modo_preparo: baseRecipe.modo_preparo
+  };
+
+  const response = await callGeminiWithRetry(() => ai.models.generateContent({
+    model: MODEL,
+    contents: [{
+      role: 'user',
+      parts: [{
+        text: `Translate and localize the following extracted recipe JSON into ${locale.languageName} for a cook in ${locale.country}.
+- Convert ALL ingredient quantities and oven temperatures to ${locale.country}'s measurement system: ${locale.unitInstructions}
+- Keep every single ingredient and step faithful to the source JSON — do NOT add or drop ingredients.
+- Preserve calories (kcal).
+
+Source recipe JSON:
+${JSON.stringify(payload)}`
+      }]
+    }],
+    config: {
+      systemInstruction: buildSystemInstruction(locale),
+      responseMimeType: "application/json",
+      responseSchema: FAST_RECIPE_SCHEMA,
+      thinkingConfig: { thinkingBudget: 0 },
+      temperature: 0,
+      maxOutputTokens: 4096
+    }
+  }));
+
+  const adapted = safeParseJson(response.text);
+  normalizeRecipe(adapted, locale);
+  if (baseRecipe.creditos_autor) adapted.creditos_autor = baseRecipe.creditos_autor;
+  console.log(`[Cache-Translate] ✅ Adaptada para ${locale.code} em ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  return adapted;
 }
 
 // ========================================================================
 // Gemini File API — Upload eficiente para arquivos grandes
 // ========================================================================
 
-/**
- * Usa a File API do Gemini para upload de arquivos grandes.
- * Muito mais eficiente que inline base64 para vídeos (binário vs base64 = 33% menos dados).
- */
 async function uploadToGeminiFileAPI(rawBuffer, mimeType, type) {
-  // Envia com a chave atual; se depois o pedido trocar de chave, partsForKey reenvia.
   const ki = currentKey;
   const ref = await uploadFileWithClient(geminiClients[ki], rawBuffer, mimeType, type);
-  uploadedMedia.set(ref.uri, { buffer: rawBuffer, mimeType, type, byKey: new Map([[ki, Promise.resolve(ref.uri)]]) });
+  uploadedMedia.set(ref.uri, {
+    buffer: rawBuffer,
+    mimeType,
+    type,
+    byKey: new Map([[ki, Promise.resolve(ref)]])
+  });
   if (uploadedMedia.size > 20) uploadedMedia.delete(uploadedMedia.keys().next().value);
   return ref;
 }
 
+function scheduleUploadedFileCleanup(fileUri) {
+  if (!fileUri) return;
+  const media = uploadedMedia.get(fileUri);
+  if (!media) return;
+  uploadedMedia.delete(fileUri);
+  for (const [ki, refPromise] of media.byKey.entries()) {
+    Promise.resolve(refPromise)
+      .then(ref => {
+        if (ref && ref.name && geminiClients[ki]) {
+          return geminiClients[ki].files.delete({ name: ref.name }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+}
+
 async function uploadFileWithClient(client, rawBuffer, mimeType, type) {
   const ext = type === 'audio' ? 'mp3' : 'mp4';
-  const tmpPath = path.join('/tmp', `gemini_upload_${Date.now()}.${ext}`);
+  const tmpPath = path.join('/tmp', `gemini_upload_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`);
 
   try {
     fs.writeFileSync(tmpPath, rawBuffer);
@@ -410,14 +533,15 @@ async function uploadFileWithClient(client, rawBuffer, mimeType, type) {
     const uploadElapsed = ((Date.now() - uploadStart) / 1000).toFixed(1);
     console.log(`[File API] ✅ Upload concluído em ${uploadElapsed}s (${uploadResult.name})`);
 
-    // Aguardar processamento do arquivo se necessário
     let file = uploadResult;
-    // Vídeos longos levam mais tempo para o Gemini preparar. Espera até 2 minutos,
-    // conferindo a cada 1s (antes eram só ~15s, pouco para vídeos de 10+ minutos).
     const waitStart = Date.now();
+    let polls = 0;
     while (file.state === 'PROCESSING') {
       if (Date.now() - waitStart > 120000) throw new Error('File API: timeout aguardando processamento');
-      await new Promise(r => setTimeout(r, 1000));
+      // Polling adaptativo: detecta conclusão bem mais rápido no começo (400ms → 800ms → 1500ms)
+      const pollDelay = polls < 5 ? 400 : polls < 15 ? 800 : 1500;
+      polls++;
+      await new Promise(r => setTimeout(r, pollDelay));
       file = await client.files.get({ name: file.name });
     }
     console.log(`[File API] ✅ Arquivo pronto (${((Date.now() - waitStart) / 1000).toFixed(1)}s de processamento)`);
@@ -426,7 +550,7 @@ async function uploadFileWithClient(client, rawBuffer, mimeType, type) {
       throw new Error('File API: processamento do arquivo falhou');
     }
 
-    return { uri: file.uri, mimeType: file.mimeType || mimeType };
+    return { uri: file.uri, name: file.name, mimeType: file.mimeType || mimeType };
   } finally {
     if (fs.existsSync(tmpPath)) {
       try { fs.unlinkSync(tmpPath); } catch (e) {}
@@ -434,19 +558,18 @@ async function uploadFileWithClient(client, rawBuffer, mimeType, type) {
   }
 }
 
-/**
- * Transcreve a FALA do vídeo em texto. Em vídeo longo a IA, olhando o vídeo direto,
- * às vezes escreve só "Ovos" em vez de "4 ovos". Num texto escrito a quantidade
- * fica clara, e dele a lista de ingredientes sai com as quantidades certas.
- */
 async function transcribeSpeech(mediaPart) {
   const t0 = Date.now();
+  const speechPart = { ...mediaPart, videoMetadata: { fps: 0.25 } };
   const response = await callGeminiWithRetry(() => ai.models.generateContent({
     model: MODEL,
-    contents: [{ role: 'user', parts: [
-      mediaPart,
-      { text: 'Transcreva em português, palavra por palavra, TUDO o que é falado neste vídeo, do começo ao fim, sem resumir e sem pular nada. Escreva os números como a pessoa falou (ex: "meia xícara", "4 ovos", "450 gramas"). Se aparecer na tela algum texto com ingrediente ou quantidade, coloque-o entre colchetes no ponto em que aparece. Responda só com a transcrição.' }
-    ] }],
+    contents: [{
+      role: 'user',
+      parts: [
+        speechPart,
+        { text: 'Transcribe verbatim, word for word, EVERYTHING spoken in this video in its original spoken language, from start to finish, without summarizing or skipping numbers/quantities. Include any on-screen ingredient or quantity text in [brackets] where it appears. Reply ONLY with the transcription.' }
+      ]
+    }],
     config: {
       mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
       thinkingConfig: { thinkingBudget: 0 },
@@ -460,46 +583,69 @@ async function transcribeSpeech(mediaPart) {
 }
 
 // ========================================================================
-// Resolução de URLs encurtadas (vm.tiktok.com, vt.tiktok.com)
+// Resolução Ultra-Rápida de URLs encurtadas (vm.tiktok.com, vt.tiktok.com)
 // ========================================================================
+// Segue apenas o cabeçalho Location sem baixar o HTML inteiro do TikTok (~150ms vs ~2s)
+// e deduplica pedidos simultâneos pelo mesmo link curto.
+
+const shortUrlCache = new Map();
+const SHORT_URL_TTL_MS = 10 * 60 * 1000;
 
 async function resolveShortUrl(url) {
-  if (/^https?:\/\/(vm|vt)\.tiktok\.com\//i.test(url)) {
-    console.log('[URL] 🔗 Link encurtado detectado — resolvendo redirect...');
+  if (!/^https?:\/\/(vm|vt)\.tiktok\.com\//i.test(url)) return url;
+
+  const cached = shortUrlCache.get(url);
+  if (cached && Date.now() - cached.ts < SHORT_URL_TTL_MS) {
+    return cached.promise;
+  }
+
+  console.log('[URL] 🔗 Link encurtado detectado — resolvendo redirect (header-only)...');
+  const t0 = Date.now();
+
+  const promise = (async () => {
+    let current = url;
     try {
-      const response = await axios.get(url, {
-        maxRedirects: 10,
-        timeout: 10000,
-        headers: { 'User-Agent': getRandomUserAgent() },
-        validateStatus: () => true,
-      });
-      const finalUrl = response.request?.res?.responseUrl || response.request?.responseURL || url;
-      console.log(`[URL] ✅ Resolvido para: ${finalUrl}`);
-      return finalUrl;
+      for (let hop = 0; hop < 5; hop++) {
+        const res = await httpClient.get(current, {
+          maxRedirects: 0,
+          timeout: 4500,
+          headers: { 'User-Agent': getRandomUserAgent() },
+          validateStatus: () => true,
+          responseType: 'stream'
+        });
+        if (res.data && typeof res.data.destroy === 'function') res.data.destroy();
+        const loc = res.headers && res.headers.location;
+        if (loc && res.status >= 300 && res.status < 400) {
+          current = new URL(loc, current).toString();
+          if (/tiktok\.com\/@[^/]+\/video\/\d+/i.test(current)) break;
+        } else {
+          break;
+        }
+      }
+      console.log(`[URL] ✅ Resolvido em ${Date.now() - t0}ms → ${current}`);
+      return current;
     } catch (err) {
-      console.warn(`[URL] ⚠️  Falha ao resolver link encurtado (${err.message}) — tentando URL original`);
+      console.warn(`[URL] ⚠️  Falha ao resolver link encurtado (${err.message}) — usando URL original`);
       return url;
     }
-  }
-  return url;
+  })();
+
+  if (shortUrlCache.size > 300) shortUrlCache.delete(shortUrlCache.keys().next().value);
+  shortUrlCache.set(url, { promise, ts: Date.now() });
+  return promise;
 }
 
 // ========================================================================
-// TikTok Audio/Video Download (Audio-First Strategy)
+// TikTok Video Download com AbortController e Fallback Paralelo
 // ========================================================================
 
-/**
- * TikWM GET — provedor principal.
- * Busca só os dados do vídeo (link, autor, legenda). O download do vídeo é feito
- * à parte, para a legenda poder ser lida enquanto o vídeo ainda está baixando.
- */
 async function fetchTikWMMeta(url) {
   console.log('[TikWM] Buscando metadata...');
   const ua = getRandomUserAgent();
 
-  const response = await axios.get('https://www.tikwm.com/api/', {
+  const response = await httpClient.get('https://www.tikwm.com/api/', {
     params: { url, hd: 0 },
-    timeout: 10000,
+    timeout: 8000,
     headers: { 'User-Agent': ua }
   });
 
@@ -508,10 +654,6 @@ async function fetchTikWMMeta(url) {
   }
 
   const data = response.data.data;
-
-  // ── SEMPRE baixar o VÍDEO ──
-  // O campo "music" do TikWM retorna apenas a trilha sonora/música de fundo,
-  // NÃO a narração do criador. A fala real está no track de áudio do vídeo.
   if (!data.play) {
     throw new Error('TikWM: nenhuma URL de vídeo encontrada');
   }
@@ -522,49 +664,51 @@ async function fetchTikWMMeta(url) {
     author: data.author?.unique_id || null,
     title: data.title || null,
     description: data.title || '',
-    duration: Number(data.duration) || 0, // segundos
-    size: Number(data.size) || 0          // bytes
+    duration: Number(data.duration) || 0,
+    size: Number(data.size) || 0
   };
 }
 
-// Guarda por 2 minutos os dados do vídeo buscados pela rota /api/recipe/info,
-// para a rota principal não precisar perguntar de novo ao TikWM (economiza ~1s).
 const metaCache = new Map();
 const META_TTL_MS = 2 * 60 * 1000;
 
-// Guarda a PROMESSA: se a tela pedir a duração (/info) e a receita (/url) ao mesmo
-// tempo, as duas usam a mesma consulta ao TikWM (ele só aceita ~1 pedido por segundo).
-async function getTikWMMeta(url) {
+function peekCachedTikWMMeta(url) {
   const key = getCacheKey(url);
   const entry = metaCache.get(key);
-  if (entry && Date.now() - entry.timestamp < META_TTL_MS) {
+  if (entry && Date.now() - entry.timestamp < META_TTL_MS) return entry.promise;
+  return null;
+}
+
+async function getTikWMMeta(url) {
+  const key = getCacheKey(url);
+  const existing = peekCachedTikWMMeta(url);
+  if (existing) {
     console.log('[TikWM] ✅ Dados do vídeo reaproveitados');
-    return entry.promise;
+    return existing;
   }
   const promise = fetchTikWMMeta(url);
   if (metaCache.size > 200) metaCache.delete(metaCache.keys().next().value);
   metaCache.set(key, { promise, timestamp: Date.now() });
-  promise.catch(() => metaCache.delete(key)); // falhou: não guarda
+  promise.catch(() => metaCache.delete(key));
   return promise;
 }
 
-// Tempo limite do download proporcional ao tamanho: vídeos longos têm 50MB+ e
-// não cabiam nos 30s fixos de antes.
 function downloadTimeoutMs(sizeBytes) {
   const sizeMB = (sizeBytes || 0) / (1024 * 1024);
   return Math.min(150000, Math.max(30000, 30000 + sizeMB * 1500));
 }
 
-async function downloadTikWMVideo(meta) {
+async function downloadTikWMVideo(meta, signal) {
   console.log('[Video] ⬇️  Baixando vídeo SD...');
   const startTime = Date.now();
 
-  const videoResponse = await axios({
+  const videoResponse = await httpClient({
     url: meta.videoUrl,
     method: 'GET',
     responseType: 'arraybuffer',
     timeout: downloadTimeoutMs(meta.size),
-    headers: { 'User-Agent': meta.ua }
+    headers: { 'User-Agent': meta.ua },
+    signal
   });
 
   const sizeMB = (videoResponse.data.byteLength / (1024 * 1024)).toFixed(1);
@@ -582,13 +726,10 @@ async function downloadTikWMVideo(meta) {
   };
 }
 
-/**
- * TikWM POST variant (fallback provider)
- */
-async function downloadViaTikWMPost(url) {
+async function downloadViaTikWMPost(url, signal) {
   console.log('[TikWM-POST] Tentando...');
   const ua = getRandomUserAgent();
-  const response = await axios({
+  const response = await httpClient({
     method: 'post',
     url: 'https://www.tikwm.com/api/',
     headers: {
@@ -599,7 +740,8 @@ async function downloadViaTikWMPost(url) {
       'Referer': 'https://www.tikwm.com/'
     },
     data: `url=${encodeURIComponent(url)}&count=12&cursor=0&web=1&hd=0`,
-    timeout: 15000
+    timeout: 12000,
+    signal
   });
 
   if (response.data.code !== 0 || !response.data.data) {
@@ -607,51 +749,46 @@ async function downloadViaTikWMPost(url) {
   }
 
   const data = response.data.data;
-  const author = data.author?.unique_id || null;
-  const title = data.title || null;
-
-  // SEMPRE baixar o VÍDEO — o campo "music" é a trilha sonora, não a narração
   const videoUrl = data.play;
   if (!videoUrl) throw new Error('TikWM-POST: Sem URL de vídeo');
 
   console.log('[TikWM-POST] ⬇️  Baixando vídeo...');
-  const videoResponse = await axios({
+  const videoResponse = await httpClient({
     url: videoUrl,
     method: 'GET',
     responseType: 'arraybuffer',
     timeout: 120000,
-    headers: { 'User-Agent': ua }
+    headers: { 'User-Agent': ua },
+    signal
   });
 
   return {
     buffer: Buffer.from(videoResponse.data),
     mimeType: 'video/mp4',
     type: 'video',
-    author,
-    title,
-    description: data.title || ''
+    author: data.author?.unique_id || null,
+    title: data.title || null,
+    description: data.title || '',
+    duration: Number(data.duration) || 0
   };
 }
 
-/**
- * TTSave fallback (video only — no audio support)
- */
-async function downloadViaTTSave(url) {
+async function downloadViaTTSave(url, signal) {
   console.log('[TTSave] Tentando...');
   const ua = getRandomUserAgent();
-  const response = await axios.post('https://ttsave.app/download',
+  const response = await httpClient.post('https://ttsave.app/download',
     { id: url, locale: 'en', tt: 'ttsave' },
     {
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': ua
       },
-      timeout: 15000
+      timeout: 12000,
+      signal
     }
   );
 
   const htmlData = typeof response.data === 'string' ? response.data : '';
-
   const downloadMatch = htmlData.match(/href="(https:\/\/[^"]*tiktokcdn[^"]*)"/) ||
     htmlData.match(/id="btn_without_watermark"[^>]*href="([^"]*)"/) ||
     htmlData.match(/href="(https:\/\/[^"]*\.mp4[^"]*)"/);
@@ -664,12 +801,13 @@ async function downloadViaTTSave(url) {
   const author = authorMatch ? authorMatch[1] : null;
 
   console.log('[TTSave] ⬇️  Baixando vídeo...');
-  const videoResponse = await axios({
+  const videoResponse = await httpClient({
     url: downloadMatch[1],
     method: 'GET',
     responseType: 'arraybuffer',
     timeout: 120000,
-    headers: { 'User-Agent': ua }
+    headers: { 'User-Agent': ua },
+    signal
   });
 
   return {
@@ -682,15 +820,11 @@ async function downloadViaTTSave(url) {
   };
 }
 
-/**
- * TikCDN/SSSTik — provedor alternativo adicional
- */
-async function downloadViaTikCDN(url) {
+async function downloadViaTikCDN(url, signal) {
   console.log('[TikCDN] Tentando via tikcdn.io...');
   const ua = getRandomUserAgent();
 
-  // Passo 1: obter o formulário do SSSTik
-  const formResponse = await axios.post('https://ssstik.io/abc?url=dl', 
+  const formResponse = await httpClient.post('https://ssstik.io/abc?url=dl',
     `id=${encodeURIComponent(url)}&locale=en&tt=ssstik`,
     {
       headers: {
@@ -699,13 +833,12 @@ async function downloadViaTikCDN(url) {
         'Origin': 'https://ssstik.io',
         'Referer': 'https://ssstik.io/'
       },
-      timeout: 15000
+      timeout: 12000,
+      signal
     }
   );
 
   const html = typeof formResponse.data === 'string' ? formResponse.data : '';
-
-  // Extrair link de download sem watermark
   const downloadMatch = html.match(/href="(https:\/\/[^"]*(?:tikcdn|ssstik)[^"]*)"/) ||
     html.match(/href="(https:\/\/[^"]*\.mp4[^"]*)"/);
 
@@ -713,21 +846,19 @@ async function downloadViaTikCDN(url) {
     throw new Error('TikCDN: não encontrou link de download');
   }
 
-  // Extrair autor se disponível
   const authorMatch = html.match(/@([a-zA-Z0-9_.]+)/);
   const author = authorMatch ? authorMatch[1] : null;
-
-  // Extrair descrição se disponível
   const descMatch = html.match(/class="maintext"[^>]*>([^<]+)</);
   const description = descMatch ? descMatch[1].trim() : '';
 
   console.log('[TikCDN] ⬇️  Baixando vídeo...');
-  const videoResponse = await axios({
+  const videoResponse = await httpClient({
     url: downloadMatch[1],
     method: 'GET',
     responseType: 'arraybuffer',
     timeout: 120000,
-    headers: { 'User-Agent': ua, 'Referer': 'https://ssstik.io/' }
+    headers: { 'User-Agent': ua, 'Referer': 'https://ssstik.io/' },
+    signal
   });
 
   return {
@@ -740,42 +871,49 @@ async function downloadViaTikCDN(url) {
   };
 }
 
-/**
- * Download com fallback em paralelo: usado quando o TikWM GET falha.
- * Todos os provedores alternativos são tentados ao mesmo tempo e vence o primeiro
- * que entregar o vídeo — assim um provedor fora do ar não trava os outros.
- * Se todos falharem, lança erro com detalhes de cada falha.
- */
-async function downloadWithFallbacks(url) {
+async function downloadWithFallbacks(url, parentSignal) {
   const providers = [
     { name: 'TikWM-POST', fn: downloadViaTikWMPost },
     { name: 'TikCDN', fn: downloadViaTikCDN },
-    { name: 'TTSave', fn: downloadViaTTSave },
+    { name: 'TTSave', fn: downloadViaTTSave }
   ];
 
   console.log('[Fallback] 🚀 Tentando ' + providers.length + ' provedores em paralelo...');
   const errors = [];
+  const controllers = providers.map(() => new AbortController());
+
+  const onParentAbort = () => controllers.forEach(c => c.abort());
+  if (parentSignal) {
+    if (parentSignal.aborted) onParentAbort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
 
   try {
-    return await Promise.any(providers.map(provider =>
-      provider.fn(url).then(
+    const winner = await Promise.any(providers.map((provider, idx) =>
+      provider.fn(url, controllers[idx].signal).then(
         result => {
-          console.log(`[Fallback] ✅ Sucesso com ${provider.name} (${(result.buffer.length / (1024*1024)).toFixed(1)}MB)`);
+          // Cancela imediatamente os demais provedores que perderam a corrida
+          controllers.forEach((c, j) => { if (j !== idx) c.abort(); });
+          console.log(`[Fallback] ✅ Sucesso com ${provider.name} (${(result.buffer.length / (1024 * 1024)).toFixed(1)}MB)`);
           return result;
         },
         err => {
           const errMsg = err.message || String(err);
-          console.error(`[Fallback] ❌ Falha em ${provider.name}: ${errMsg}`);
-          errors.push(`${provider.name}: ${errMsg}`);
+          if (err.code !== 'ERR_CANCELED') {
+            console.error(`[Fallback] ❌ Falha em ${provider.name}: ${errMsg}`);
+            errors.push(`${provider.name}: ${errMsg}`);
+          }
           throw err;
         }
       )
     ));
+    return winner;
   } catch (e) {
-    // Promise.any só rejeita quando todos falharam — os erros já estão em "errors"
+    // Promise.any só rejeita quando todos falham
+  } finally {
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
 
-  // Categorizar o erro para mensagens mais úteis ao usuário
   const allErrors = errors.join('\n');
   const isRateLimit = /429|rate.?limit|too many|blocked|forbidden|403/i.test(allErrors);
   const downloadError = new Error(`Nenhum provedor conseguiu baixar o vídeo.\nDetalhes:\n${allErrors}`);
@@ -784,23 +922,11 @@ async function downloadWithFallbacks(url) {
 }
 
 // ========================================================================
-// Rota rápida pela legenda
+// Rota rápida pela legenda (Multilíngue + FAST_RECIPE_SCHEMA)
 // ========================================================================
 
-// Legenda com receita (>100 chars + palavras-chave) pode ser processada só como TEXTO (1-3s).
-function captionLooksLikeRecipe(description) {
-  return !!description
-    && description.length > 100
-    && /ingredientes?|modo de preparo|colher|xícara|gramas?|\bg\b|\bml\b|\bkg\b/i.test(description);
-}
-
-/**
- * Extrai a receita só do texto da legenda.
- * Retorna a receita se ela tiver ingredientes E modo de preparo; senão retorna null
- * (ex: a legenda só tem a lista de ingredientes) e o vídeo é usado para completar.
- */
-async function extractRecipeFromCaption(description, author) {
-  console.log(`[Smart Route] ⚡ Legenda contém receita — processando como TEXTO`);
+async function extractRecipeFromCaption(description, author, locale) {
+  console.log(`[Smart Route] ⚡ Legenda contém receita — processando como TEXTO (${locale.code})`);
   const geminiStart = Date.now();
 
   try {
@@ -809,36 +935,35 @@ async function extractRecipeFromCaption(description, author) {
       contents: [{
         role: 'user',
         parts: [{
-          text: `Extraia a receita do texto abaixo (legenda de um vídeo do TikTok). Ingredientes e modo de preparo devem vir SOMENTE do texto. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.\n\n${description}`
+          text: `Extract the recipe from this TikTok caption into ${locale.languageName}, adapting all measurements and oven temperatures to ${locale.country} (${locale.unitLabel}). Extract ingredients and steps ONLY from the text; estimate calories (kcal) per ingredient.\n\n${description}`
         }]
       }],
       config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
+        systemInstruction: buildSystemInstruction(locale),
         responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
+        responseSchema: FAST_RECIPE_SCHEMA,
         thinkingConfig: { thinkingBudget: 0 },
         temperature: 0,
         maxOutputTokens: 4000
       }
     }));
 
-    const textResult = JSON.parse(response.text);
+    const textResult = safeParseJson(response.text);
     const geminiElapsed = ((Date.now() - geminiStart) / 1000).toFixed(1);
     console.log(`[Smart Route] ✅ Gemini-texto respondeu em ${geminiElapsed}s`);
 
     const hasIngredients = textResult.ingredientes
       && textResult.ingredientes.some(sec => sec.itens && sec.itens.length > 0);
-    const hasSteps = textResult.modo_preparo
-      && textResult.modo_preparo.some(sec => sec.passos && sec.passos.length > 0);
+    const hasRecipeSteps = hasSteps(textResult);
 
-    if (!textResult.erro && textResult.titulo && hasIngredients && hasSteps) {
-      normalizeRecipe(textResult);
+    if (!textResult.erro && textResult.titulo && hasIngredients && hasRecipeSteps) {
+      normalizeRecipe(textResult, locale);
       if (author) {
         textResult.creditos_autor = author.startsWith('@') ? author : `@${author}`;
       }
       return textResult;
     }
-    console.log(`[Smart Route] ⚠️  Legenda não gerou receita válida — fallback para vídeo`);
+    console.log('[Smart Route] ⚠️  Legenda incompleta — fallback para vídeo');
   } catch (captionErr) {
     console.warn(`[Smart Route] ⚠️  Falha no processamento da legenda: ${captionErr.message} — fallback para vídeo`);
   }
@@ -846,43 +971,94 @@ async function extractRecipeFromCaption(description, author) {
 }
 
 // ========================================================================
+// Helpers de URL e Metadados
+// ========================================================================
+
+function authorFromUrl(url) {
+  const m = String(url || '').match(/tiktok\.com\/@([A-Za-z0-9_.]+)/i);
+  return m ? m[1] : null;
+}
+
+function cleanTikTokUrl(url) {
+  const urlMatch = String(url || '').match(/(https?:\/\/[^\s]+)/);
+  if (urlMatch) url = urlMatch[0];
+  return String(url || '').replace(/[,.!?;:]+$/, '').trim();
+}
+
+async function fetchTikTokPageDuration(url) {
+  const response = await httpClient.get(url, {
+    timeout: 4500,
+    headers: { 'User-Agent': getRandomUserAgent(), 'Accept-Language': 'en-US,en;q=0.9' },
+    responseType: 'text'
+  });
+  const m = String(response.data || '').match(/"duration":(\d+)/);
+  if (!m || !Number(m[1])) throw new Error('duração não encontrada na página');
+  return Number(m[1]);
+}
+
+// ========================================================================
 // API Routes
 // ========================================================================
 
+// Consulta a cota diária do usuário sem descontar
+app.get('/api/quota', (req, res) => {
+  const tzOffset = req.query.tzOffset ?? 0;
+  const status = getQuotaStatus(req, tzOffset);
+  res.json(publicQuotaShape(status));
+});
+
+// Lista os idiomas e padrões de medidas suportados
+app.get('/api/locales', (req, res) => {
+  res.json(Object.values(LOCALES).map(l => ({
+    code: l.code,
+    country: l.country,
+    measurementSystem: l.measurementSystem,
+    unitLabel: l.unitLabel,
+    tempUnit: l.tempUnit
+  })));
+});
+
 app.post('/api/recipe/audio', upload.single('audio'), async (req, res) => {
+  const locale = resolveLocale(req.body?.locale);
+  const tzOffset = req.body?.tzOffset ?? 0;
+
   if (!req.file) {
-    return res.status(400).json({ error: 'Nenhum arquivo de áudio enviado.' });
+    return res.status(400).json({ error: getLocalizedError(locale.code, 'INVALID_INPUT') });
   }
 
   const filePath = req.file.path;
   const mimeType = req.file.mimetype || 'audio/mp3';
 
+  const quotaStatus = getQuotaStatus(req, tzOffset);
+  if (!quotaStatus.allowed) {
+    if (fs.existsSync(filePath)) try { fs.unlinkSync(filePath); } catch (e) {}
+    return res.status(429).json({
+      error: getLocalizedError(locale.code, 'DAILY_LIMIT_REACHED'),
+      errorCode: 'DAILY_LIMIT_REACHED',
+      quota: publicQuotaShape(quotaStatus)
+    });
+  }
+
   try {
     const startTime = Date.now();
-    console.log(`\n========================================`);
-    console.log(`[Audio Upload] Processando: ${filePath} (${mimeType})`);
-    console.log(`========================================`);
+    console.log(`\n[Audio Upload] Processando (${locale.code}): ${filePath} (${mimeType})`);
 
     const fileBytes = fs.readFileSync(filePath);
     const base64Data = fileBytes.toString('base64');
 
-    console.log('[Gemini] Gerando conteúdo...');
-
     const response = await callGeminiWithRetry(() => ai.models.generateContent({
       model: MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inlineData: { data: base64Data, mimeType: mimeType } },
-            { text: "Extraia a receita deste conteúdo. Ingredientes e modo de preparo devem vir SOMENTE do que é dito ou mostrado. Para calorias (kcal), estime os valores nutricionais de cada ingrediente." }
-          ]
-        }
-      ],
+      contents: [{
+        role: 'user',
+        parts: [
+          { inlineData: { data: base64Data, mimeType } },
+          { text: `Extract the recipe from this audio into ${locale.languageName}, adapting all measurements and temperatures to ${locale.country} (${locale.unitLabel}). Estimate calories (kcal) per ingredient.` }
+        ]
+      }],
       config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
+        systemInstruction: buildSystemInstruction(locale),
         responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
+        responseSchema: FAST_RECIPE_SCHEMA,
         thinkingConfig: { thinkingBudget: 0 },
         temperature: 0,
         maxOutputTokens: 4000
@@ -891,174 +1067,202 @@ app.post('/api/recipe/audio', upload.single('audio'), async (req, res) => {
 
     fs.unlinkSync(filePath);
 
-    let textResponse = response.text;
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`[Gemini] ✅ Resposta recebida em ${elapsed}s`);
+    console.log(`[Gemini] ✅ Áudio processado em ${elapsed}s`);
 
-    const recipeData = JSON.parse(textResponse);
-    res.json(recipeData);
-
+    const recipeData = safeParseJson(response.text);
+    normalizeRecipe(recipeData, locale);
+    const updatedQuota = recordQuotaUsage(req, res, tzOffset);
+    res.json({ ...recipeData, _quota: updatedQuota });
   } catch (error) {
     console.error('Error processing audio:', error);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-    res.status(500).json({ error: 'Falha ao processar o áudio e gerar a receita.', details: error.message });
+    if (fs.existsSync(filePath)) try { fs.unlinkSync(filePath); } catch (e) {}
+    res.status(500).json({
+      error: getLocalizedError(locale.code, 'INTERNAL_ERROR'),
+      errorCode: 'INTERNAL_ERROR',
+      details: error.message
+    });
   }
 });
 
-// O autor vem do próprio link (tiktok.com/@autor/video/...). É mais confiável que o
-// dos provedores alternativos, que às vezes pegavam lixo da página (ex: "@media" do CSS).
-function authorFromUrl(url) {
-  const m = String(url || '').match(/tiktok\.com\/@([A-Za-z0-9_.]+)/i);
-  return m ? m[1] : null;
-}
-
-// Normaliza o link colado (tira texto em volta e pontuação no fim).
-function cleanTikTokUrl(url) {
-  const urlMatch = String(url || '').match(/(https?:\/\/[^\s]+)/);
-  if (urlMatch) url = urlMatch[0];
-  return String(url || '').replace(/[,.!?;:]+$/, '').trim();
-}
-
-// Plano B para a duração: a própria página do TikTok traz "duration":<segundos>.
-async function fetchTikTokPageDuration(url) {
-  const response = await axios.get(url, {
-    timeout: 6000,
-    headers: { 'User-Agent': getRandomUserAgent(), 'Accept-Language': 'pt-BR,pt;q=0.9' },
-    responseType: 'text'
-  });
-  const m = String(response.data || '').match(/"duration":(\d+)/);
-  if (!m || !Number(m[1])) throw new Error('duração não encontrada na página');
-  return Number(m[1]);
-}
-
 /**
- * Rota rápida (~1s) que a tela chama antes da principal: diz a duração do vídeo,
- * para avisar quando ele é longo e mostrar uma contagem de tempo adequada.
- * Se a receita já estiver no cache, devolve a receita direto.
+ * Rota rápida (~1s) de metadados: informa duração para aviso de vídeo longo.
+ * IMPORTANTE: NÃO dispara nova chamada ao TikWM — evita colidir com o limite de
+ * 1 req/s do TikWM durante a chamada simultânea de /api/recipe/url!
  */
 app.post('/api/recipe/info', async (req, res) => {
+  const locale = resolveLocale(req.body?.locale);
   let url = cleanTikTokUrl(req.body?.url);
-  if (!/tiktok\.com/i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
+  if (!/tiktok\.com/i.test(url)) {
+    return res.status(400).json({ error: getLocalizedError(locale.code, 'INVALID_URL'), errorCode: 'INVALID_URL' });
+  }
+
   try {
     url = await resolveShortUrl(url);
-    const cached = getCachedRecipe(url);
-    if (cached) return res.json({ cached: true, recipe: cached });
-    // TikWM e a página do TikTok ao mesmo tempo; vale a primeira que trouxer a duração.
-    let tikwmMeta = null;
-    const tikwm = getTikWMMeta(url).then(m => (tikwmMeta = m));
-    tikwm.catch(() => {});
-    const duration = await Promise.any([
-      tikwm.then(m => { if (!m.duration) throw new Error('sem duração'); return m.duration; }),
-      fetchTikTokPageDuration(url)
-    ]);
-    const meta = tikwmMeta; // só existe se o TikWM já respondeu
+    const cachedExact = getCachedRecipe(url, locale.code);
+    if (cachedExact) return res.json({ cached: true, fastTranslate: false, duration: 0, longVideo: false });
+
+    const cachedBase = getBaseCachedRecipe(url);
+    if (cachedBase) return res.json({ cached: false, fastTranslate: true, duration: 0, longVideo: false, captionHasRecipe: true });
+
+    // Se o TikWM já estiver no cache em memória, reaproveita sem fazer pedido extra
+    const existingMetaPromise = peekCachedTikWMMeta(url);
+    if (existingMetaPromise) {
+      const meta = await existingMetaPromise.catch(() => null);
+      if (meta) {
+        return res.json({
+          duration: meta.duration || null,
+          longVideo: (meta.duration || 0) >= LONG_VIDEO_SECONDS,
+          captionHasRecipe: captionLooksLikeRecipe(meta.description)
+        });
+      }
+    }
+
+    const duration = await fetchTikTokPageDuration(url);
     res.json({
       duration,
       longVideo: duration >= LONG_VIDEO_SECONDS,
-      captionHasRecipe: meta ? captionLooksLikeRecipe(meta.description) : false
+      captionHasRecipe: false
     });
   } catch (err) {
-    // Não é grave: a tela só não mostra o aviso de vídeo longo.
     res.json({ duration: null, longVideo: false });
   }
 });
 
-const inflightUrls = new Map(); // links sendo processados agora
+// Promises em andamento por "url::locale" — pedidos repetidos esperam com 0ms de polling!
+const inflightUrls = new Map();
 
 app.post('/api/recipe/url', async (req, res) => {
-  let { url } = req.body;
-  if (!url) return res.status(400).json({ error: "URL é obrigatória.", errorCode: 'INVALID_INPUT' });
+  const locale = resolveLocale(req.body?.locale);
+  const tzOffset = req.body?.tzOffset ?? 0;
 
-  // ── Sanitização de URL ──
-  // Extrai apenas o link caso o usuário tenha colado um texto junto (ex: "Olha essa receita: https...")
-  const urlMatch = url.match(/(https?:\/\/[^\s]+)/);
-  if (urlMatch) {
-    url = urlMatch[0];
+  let url = cleanTikTokUrl(req.body?.url);
+  if (!url) {
+    return res.status(400).json({ error: getLocalizedError(locale.code, 'INVALID_INPUT'), errorCode: 'INVALID_INPUT' });
   }
-  // Remove pontuações no final do link (como vírgula, ponto, etc.)
-  url = url.replace(/[,.!?;:]+$/, '').trim();
 
-  // ── Validar domínio TikTok ──
   if (!/tiktok\.com/i.test(url)) {
     return res.status(400).json({
-      error: 'Por favor, insira um link válido do TikTok (ex: https://www.tiktok.com/@user/video/...).',
+      error: getLocalizedError(locale.code, 'INVALID_URL'),
       errorCode: 'INVALID_URL'
     });
   }
 
-  // ── Resolver links encurtados (vm.tiktok.com, vt.tiktok.com) ──
+  // Resolve link curto antes de checar cache e cota (evita duplicidade de link curto vs longo)
   url = await resolveShortUrl(url);
+  const quotaUrlKey = getLocaleCacheKey(url, locale.code);
 
-  // ── Verificar cache ──
-  const cached = getCachedRecipe(url);
+  // ── Verificar limite diário (3/dia) ANTES de gastar TikWM ou Gemini ──
+  const quotaStatus = getQuotaStatus(req, tzOffset, quotaUrlKey);
+  if (!quotaStatus.allowed) {
+    console.log(`[Quota] 🚫 Limite diário atingido (${quotaStatus.used}/${quotaStatus.limit})`);
+    return res.status(429).json({
+      error: getLocalizedError(locale.code, 'DAILY_LIMIT_REACHED'),
+      errorCode: 'DAILY_LIMIT_REACHED',
+      quota: publicQuotaShape(quotaStatus)
+    });
+  }
+
+  // ── 1. Cache exato (mesma URL + mesmo idioma/país) → resposta instantânea ──
+  const cached = getCachedRecipe(url, locale.code);
   if (cached) {
-    return res.json(cached);
+    const updatedQuota = recordQuotaUsage(req, res, tzOffset, quotaUrlKey);
+    return res.json({ ...cached, _quota: updatedQuota });
   }
 
-  // Pedido repetido do mesmo link (ex.: o celular perdeu a conexao e tentou de novo):
-  // espera o pedido que ja esta rodando em vez de comecar tudo de novo.
-  if (inflightUrls.has(url)) {
-    const limite = Date.now() + 280000;
-    while (Date.now() < limite && inflightUrls.has(url)) {
-      await new Promise(r => setTimeout(r, 2000));
-      const pronto = getCachedRecipe(url);
-      if (pronto) return res.json(pronto);
+  // ── 2. Cache cross-idioma (mesma URL já extraída em outro idioma) → traduz em ~1s sem baixar vídeo! ──
+  const baseCached = getBaseCachedRecipe(url);
+  if (baseCached) {
+    try {
+      const adapted = await adaptCachedRecipeToLocale(baseCached, locale);
+      if (adapted && hasSteps(adapted)) {
+        setCachedRecipe(url, locale.code, adapted);
+        const updatedQuota = recordQuotaUsage(req, res, tzOffset, quotaUrlKey);
+        return res.json({ ...adapted, _quota: updatedQuota });
+      }
+    } catch (translateErr) {
+      console.warn(`[Cache-Translate] ⚠️  Falha ao traduzir cache (${translateErr.message}) — seguindo extração normal`);
     }
-    const pronto = getCachedRecipe(url);
-    if (pronto) return res.json(pronto);
   }
-  inflightUrls.set(url, Date.now());
 
-  try {
+  // ── 3. Pedido repetido em andamento → aguarda diretamente a Promise (0ms de atraso!) ──
+  const inflightKey = getLocaleCacheKey(url, locale.code);
+  if (inflightUrls.has(inflightKey)) {
+    console.log(`[Inflight] 🔗 Unindo pedido duplicado para ${inflightKey}`);
+    try {
+      const sharedResult = await inflightUrls.get(inflightKey);
+      if (sharedResult && sharedResult.ok) {
+        const updatedQuota = recordQuotaUsage(req, res, tzOffset, quotaUrlKey);
+        return res.json({ ...sharedResult.data, _quota: updatedQuota });
+      }
+      if (sharedResult && sharedResult.status) {
+        return res.status(sharedResult.status).json(sharedResult.body);
+      }
+    } catch (e) {
+      // Se o pedido original falhou com erro inesperado, segue abaixo
+    }
+  }
+
+  // Cria a tarefa compartilhada para este (url + locale)
+  const taskPromise = (async () => {
     const startTime = Date.now();
+    const downloadAbort = new AbortController();
+    let uploadedFileUri = null;
+
     console.log(`\n========================================`);
-    console.log(`[URL] Processando: ${url}`);
+    console.log(`[URL] Processando (${locale.code} · ${locale.country}): ${url}`);
     console.log(`========================================`);
 
-    // 1. Dados do vídeo (link + legenda) primeiro; o download do vídeo começa
-    //    logo em seguida e corre em paralelo com a leitura da legenda.
-    //    O TikWM às vezes fica sem responder (vimos 10s de espera à toa na Vercel).
-    //    Ele ganha 4s de vantagem; se não responder, os outros provedores começam juntos
-    //    e vence quem entregar o vídeo primeiro.
+    // 1. Metadata do TikWM ganha 2s de vantagem (antes 4s). Se demorar, provedores
+    //    alternativos correm em paralelo e quem vencer cancela os outros.
     const metaPromise = getTikWMMeta(url).catch(metaErr => {
       console.warn(`[TikWM] ⚠️  ${metaErr.message} — usando provedores alternativos`);
       return null;
     });
-    let meta = await Promise.race([metaPromise, new Promise(r => setTimeout(() => r(undefined), 4000))]);
-    if (meta && meta.duration) console.log(`[TikWM] 🎬 Vídeo de ${Math.round(meta.duration / 60)} min (${(meta.size / (1024 * 1024)).toFixed(1)}MB)`);
+
+    let meta = await Promise.race([
+      metaPromise,
+      new Promise(r => setTimeout(() => r(undefined), 2000))
+    ]);
+
+    if (meta && meta.duration) {
+      console.log(`[TikWM] 🎬 Vídeo de ${Math.round(meta.duration / 60)} min (${(meta.size / (1024 * 1024)).toFixed(1)}MB)`);
+    }
 
     let mediaPromise;
     if (meta) {
-      mediaPromise = downloadTikWMVideo(meta).catch(err => {
+      mediaPromise = downloadTikWMVideo(meta, downloadAbort.signal).catch(err => {
+        if (downloadAbort.signal.aborted) throw err;
         console.warn(`[Video] ⚠️  Download pelo TikWM falhou (${err.message}) — usando provedores alternativos`);
-        return downloadWithFallbacks(url);
+        return downloadWithFallbacks(url, downloadAbort.signal);
       });
     } else if (meta === null) {
-      mediaPromise = downloadWithFallbacks(url);
+      mediaPromise = downloadWithFallbacks(url, downloadAbort.signal);
     } else {
-      console.warn('[TikWM] ⏳ Lento — provedores alternativos começam em paralelo');
+      console.warn('[TikWM] ⏳ Lento (>2s) — provedores alternativos começam em paralelo');
       meta = null;
+      const raceAbort = new AbortController();
+      const onOuterAbort = () => raceAbort.abort();
+      downloadAbort.signal.addEventListener('abort', onOuterAbort, { once: true });
       mediaPromise = Promise.any([
-        downloadWithFallbacks(url),
+        downloadWithFallbacks(url, raceAbort.signal).then(r => { raceAbort.abort(); return r; }),
         metaPromise.then(m => {
           if (!m) throw new Error('TikWM sem dados');
-          return downloadTikWMVideo(m);
+          return downloadTikWMVideo(m, raceAbort.signal).then(r => { raceAbort.abort(); return r; });
         })
       ]).catch(e => { throw (e.errors && e.errors[0]) || e; });
     }
-    // Evita "unhandled rejection" quando a legenda resolve e o vídeo nunca é aguardado
     mediaPromise.catch(() => {});
 
-    // 2. ROTA RÁPIDA: legenda com receita → responde sem esperar o vídeo
+    // 2. ROTA RÁPIDA: legenda com receita (em QUALQUER idioma) → responde em 1-3s e cancela download!
     if (meta && captionLooksLikeRecipe(meta.description)) {
-      const captionRecipe = await extractRecipeFromCaption(meta.description, authorFromUrl(url) || meta.author);
+      const captionRecipe = await extractRecipeFromCaption(meta.description, authorFromUrl(url) || meta.author, locale);
       if (captionRecipe) {
-        setCachedRecipe(url, captionRecipe);
+        downloadAbort.abort(); // Para imediatamente o download do vídeo em segundo plano!
+        setCachedRecipe(url, locale.code, captionRecipe);
         const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-        console.log(`\n🏁 TOTAL: ${totalElapsed}s [FAST PATH — legenda]\n`);
-        return res.json(captionRecipe);
+        console.log(`\n🏁 TOTAL: ${totalElapsed}s [FAST PATH — legenda ${locale.code}]\n`);
+        return { ok: true, data: captionRecipe };
       }
     }
 
@@ -1068,290 +1272,304 @@ app.post('/api/recipe/url', async (req, res) => {
       mediaData = await mediaPromise;
     } catch (downloadError) {
       console.error('[Download] ❌ Todos os provedores falharam:', downloadError.message);
-      const errorMsg = downloadError.isRateLimit
-        ? 'O TikTok está bloqueando downloads temporariamente. Tente novamente em alguns minutos.'
-        : 'Não foi possível baixar o vídeo do TikTok. Verifique se o link é válido e se o vídeo é público.';
       const errorCode = downloadError.isRateLimit ? 'DOWNLOAD_BLOCKED' : 'DOWNLOAD_FAILED';
-      return res.status(400).json({
-        error: errorMsg,
-        errorCode,
-        debug_error: downloadError.message
-      });
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: getLocalizedError(locale.code, errorCode),
+          errorCode,
+          debug_error: downloadError.message
+        }
+      };
     }
 
     const downloadElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`[Download] ⏱️  ${downloadElapsed}s (${mediaData.type})`);
-    if (mediaData.description) {
-      console.log(`[Legenda] 📝 Descrição encontrada (${mediaData.description.length} chars)`);
-    } else {
-      console.log(`[Legenda] ⚠️  Sem descrição/legenda disponível`);
-    }
 
-    // Legenda vinda de um provedor alternativo (o TikWM falhou, então ela ainda não foi lida)
+    // Legenda vinda de provedor alternativo (TikWM tinha falhado)
     if (!meta && captionLooksLikeRecipe(mediaData.description)) {
-      const captionRecipe = await extractRecipeFromCaption(mediaData.description, authorFromUrl(url) || mediaData.author);
+      const captionRecipe = await extractRecipeFromCaption(mediaData.description, authorFromUrl(url) || mediaData.author, locale);
       if (captionRecipe) {
-        setCachedRecipe(url, captionRecipe);
+        setCachedRecipe(url, locale.code, captionRecipe);
         const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-        console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s) [FAST PATH — legenda]\n`);
-        return res.json(captionRecipe);
+        console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s) [FAST PATH — legenda ${locale.code}]\n`);
+        return { ok: true, data: captionRecipe };
       }
     }
 
-    // ── ROTA PADRÃO: Processar VÍDEO com Gemini ──
-    console.log(`[Gemini] Processando ${mediaData.type} com ${MODEL}...`);
+    // ── 4. ROTA PADRÃO: Processar VÍDEO com Gemini (FPS adaptativo + Schema enxuto) ──
     const geminiStart = Date.now();
-
     const mediaSizeMB = mediaData.buffer.length / (1024 * 1024);
-    // Envio direto (inline) é bem mais rápido que a File API, mas o pedido ao Gemini
-    // tem limite de 20MB e o base64 aumenta o arquivo em ~33% → até 14MB cabe.
     const USE_FILE_API_THRESHOLD_MB = 14;
 
-    // Duração do vídeo: pelo TikWM ou lida do próprio arquivo MP4.
     const videoSeconds = mediaData.duration || mp4DurationSeconds(mediaData.buffer);
     const isLongVideo = videoSeconds ? videoSeconds >= LONG_VIDEO_SECONDS : mediaSizeMB > 30;
-    if (videoSeconds) console.log(`[Video] 🎬 Duração: ${Math.round(videoSeconds)}s${isLongVideo ? ' (vídeo longo)' : ''}`);
+    const useScratchpad = videoSeconds ? videoSeconds >= SCRATCHPAD_VIDEO_SECONDS : mediaSizeMB > 10;
+    const videoFps = chooseVideoFps(videoSeconds);
+    const activeSchema = useScratchpad ? LONG_RECIPE_SCHEMA : FAST_RECIPE_SCHEMA;
 
-    const promptText = `Extraia a receita deste conteúdo. Ingredientes e modo de preparo devem vir SOMENTE do que é dito, mostrado ou escrito na legenda. Em cada ingrediente, coloque a quantidade sempre que ela for dita ou mostrada em qualquer momento do vídeo (ex: "4 ovos", "1/2 xícara de óleo", "450 g de polvilho doce") — não deixe só o nome se a quantidade foi dita. Antes, anote em "falas_ingredientes" as frases do vídeo que citam ingredientes e quantidades, e use-as para montar a lista. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.${mediaData.description ? `\n\n--- LEGENDA/DESCRIÇÃO DO VÍDEO ---\n${mediaData.description}` : ''}`;
+    console.log(`[Gemini] Processando ${mediaData.type} (${videoSeconds ? Math.round(videoSeconds) + 's' : mediaSizeMB.toFixed(1) + 'MB'}, fps=${videoFps}, schema=${useScratchpad ? 'long' : 'fast'}, locale=${locale.code}) com ${MODEL}...`);
+
+    const scratchpadHint = useScratchpad
+      ? ' First note spoken/on-screen ingredient quotes briefly in "falas_ingredientes", then build the ingredients list from them.'
+      : '';
+
+    const promptText = `Extract the culinary recipe from this TikTok video into ${locale.languageName} for a cook in ${locale.country}.
+- Convert ALL measurements and oven temperatures to ${locale.country}'s units (${locale.unitLabel}), e.g. ${locale.exampleIngredients}.
+- Include the exact quantity for every ingredient whenever spoken, shown on screen, or written in the caption (never leave only the ingredient name if a quantity was given).${scratchpadHint}
+- Ingredients and steps must come ONLY from the video/caption. Estimate calories (kcal) per ingredient.${mediaData.description ? `\n\n--- VIDEO CAPTION ---\n${mediaData.description}` : ''}`;
 
     let contentParts;
+    const videoMetaObj = videoFps < 1.0 ? { videoMetadata: { fps: videoFps } } : {};
 
     if (mediaSizeMB > USE_FILE_API_THRESHOLD_MB) {
       console.log(`[Gemini] Arquivo grande (${mediaSizeMB.toFixed(1)}MB) — usando File API`);
       const fileRef = await uploadToGeminiFileAPI(mediaData.buffer, mediaData.mimeType, mediaData.type);
+      uploadedFileUri = fileRef.uri;
       contentParts = [
-        { fileData: { fileUri: fileRef.uri, mimeType: fileRef.mimeType } },
+        { fileData: { fileUri: fileRef.uri, mimeType: fileRef.mimeType }, ...videoMetaObj },
         { text: promptText }
       ];
     } else {
       console.log(`[Gemini] Arquivo pequeno (${mediaSizeMB.toFixed(1)}MB) — usando inline`);
       contentParts = [
-        { inlineData: { data: mediaData.buffer.toString('base64'), mimeType: mediaData.mimeType } },
+        { inlineData: { data: mediaData.buffer.toString('base64'), mimeType: mediaData.mimeType }, ...videoMetaObj },
         { text: promptText }
       ];
     }
 
-    let transcriptPromise = null;
+    const systemInstruction = buildSystemInstruction(locale);
 
-    const askRecipe = () => callGeminiWithRetry(() => ai.models.generateContent({
-      model: MODEL,
-      contents: [{ role: 'user', parts: contentParts }],
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
-        // Resolução baixa: ~4x menos dados por quadro → IA responde mais rápido. O áudio não muda.
-        mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
-        // Vídeo longo: um pouco de raciocínio para não perder ingredientes e quantidades
-        // ditos ao longo de 10+ minutos. Vídeo curto continua sem (mais rápido).
-        thinkingConfig: { thinkingBudget: isLongVideo ? 1024 : 0 },
-        temperature: 0,
-        // Receitas de vídeos longos são maiores; 4000 cortava a resposta no meio.
-        // O limite maior não deixa as receitas curtas mais lentas.
-        maxOutputTokens: 8192
+    try {
+      const askRecipe = () => callGeminiWithRetry(() => ai.models.generateContent({
+        model: MODEL,
+        contents: [{ role: 'user', parts: contentParts }],
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseSchema: activeSchema,
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
+          thinkingConfig: { thinkingBudget: isLongVideo ? 1024 : 0 },
+          temperature: 0,
+          maxOutputTokens: isLongVideo ? 8192 : 4096
+        }
+      }));
+
+      let recipeData = null;
+      for (let tentativa = 1; tentativa <= 2; tentativa++) {
+        const response = await askRecipe();
+        const raw = String(response.text || '');
+        try {
+          recipeData = safeParseJson(raw);
+        } catch (parseErr) {
+          recipeData = null;
+        }
+        const ok = recipeData && !(recipeData.erro && !hasSteps(recipeData))
+          && Array.isArray(recipeData.modo_preparo) && hasSteps(recipeData);
+        if (ok || (recipeData && recipeData.erro && !hasSteps(recipeData))) break;
+        console.warn(`[Gemini] ⚠️  Resposta incompleta (tentativa ${tentativa}/2): fim=${response.candidates?.[0]?.finishReason}`);
+        if (Date.now() - startTime > 200000) break;
       }
-    }));
 
-    // A IA do plano gratuito às vezes devolve uma resposta incompleta (sem título,
-    // ingredientes ou passos). Nesse caso pede de novo UMA vez antes de desistir.
-    let recipeData = null;
-    for (let tentativa = 1; tentativa <= 2; tentativa++) {
-      const response = await askRecipe();
-      const raw = String(response.text || '');
-      try {
-        recipeData = JSON.parse(raw.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
-      } catch (parseErr) {
-        recipeData = null;
+      if (!recipeData) throw new Error('JSON inválido na resposta da IA');
+      if (recipeData.erro && hasSteps(recipeData)) delete recipeData.erro;
+      if (!recipeData.titulo && hasSteps(recipeData)) {
+        recipeData.titulo = (mediaData.title || locale.defaultTitle).replace(/#\S+/g, '').trim() || locale.defaultTitle;
       }
-      const ok = recipeData && !(recipeData.erro && !hasSteps(recipeData))
-        && Array.isArray(recipeData.modo_preparo) && hasSteps(recipeData);
-      if (ok || (recipeData && recipeData.erro && !hasSteps(recipeData))) break;
-      console.warn(`[Gemini] ⚠️  Resposta incompleta (tentativa ${tentativa}/2): fim=${response.candidates?.[0]?.finishReason} campos=${recipeData ? Object.keys(recipeData).join(',') : 'JSON inválido'} início=${raw.slice(0, 200).replace(/\s+/g, ' ')}`);
-      if (Date.now() - startTime > 200000) break;
-    }
-    if (!recipeData) throw new Error('JSON inválido na resposta da IA');
-    // "erro" preenchido junto com uma receita completa (ex: "nenhum") não é erro de verdade.
-    if (recipeData.erro && hasSteps(recipeData)) delete recipeData.erro;
-    if (!recipeData.titulo && hasSteps(recipeData)) recipeData.titulo = (mediaData.title || 'Receita').replace(/#\S+/g, '').trim() || 'Receita';
-    if (!Array.isArray(recipeData.ingredientes)) recipeData.ingredientes = [];
+      if (!Array.isArray(recipeData.ingredientes)) recipeData.ingredientes = [];
 
-    const geminiElapsed = ((Date.now() - geminiStart) / 1000).toFixed(1);
-    console.log(`[Gemini] ✅ Resposta em ${geminiElapsed}s`);
+      const geminiElapsed = ((Date.now() - geminiStart) / 1000).toFixed(1);
+      console.log(`[Gemini] ✅ Resposta em ${geminiElapsed}s`);
 
-    // Verificar se o Gemini indicou que não encontrou receita
-    if (recipeData.erro) {
-      console.warn(`[Gemini] ⚠️  Nenhuma receita encontrada: ${recipeData.erro}`);
-      // Detectar se é uma compilação com múltiplas receitas
-      const isCompilation = /múltiplas|compilação|várias receitas|multiple|compilation/i.test(recipeData.erro);
-      const errorMsg = isCompilation
-        ? 'Este vídeo parece conter múltiplas receitas. Tente com um vídeo que contenha uma única receita.'
-        : 'O vídeo não contém uma receita clara com ingredientes e modo de preparo. Verifique se o vídeo é de uma receita culinária.';
-      const errorCode = isCompilation ? 'MULTIPLE_RECIPES' : 'NO_RECIPE';
-      return res.status(400).json({ error: errorMsg, errorCode });
-    }
+      if (recipeData.erro) {
+        console.warn(`[Gemini] ⚠️  Nenhuma receita encontrada: ${recipeData.erro}`);
+        const isCompilation = /múltiplas|compilação|várias receitas|multiple|compilation|varias recetas|plusieurs recettes|mehrere rezepte/i.test(recipeData.erro);
+        const errorCode = isCompilation ? 'MULTIPLE_RECIPES' : 'NO_RECIPE';
+        return {
+          ok: false,
+          status: 400,
+          body: { error: getLocalizedError(locale.code, errorCode), errorCode }
+        };
+      }
 
-    // Validação básica: verificar se a receita tem estrutura mínima
-    if (!recipeData.titulo || !recipeData.ingredientes || !recipeData.modo_preparo) {
-      console.warn('[Gemini] ⚠️  Resposta sem estrutura de receita válida');
-      return res.status(400).json({
-        error: 'O vídeo não parece conter uma receita completa. Tente com um vídeo que mostre ingredientes e modo de preparo.',
-        errorCode: 'NO_RECIPE'
-      });
-    }
+      if (!recipeData.titulo || !recipeData.ingredientes || !recipeData.modo_preparo) {
+        return {
+          ok: false,
+          status: 400,
+          body: { error: getLocalizedError(locale.code, 'NO_RECIPE'), errorCode: 'NO_RECIPE' }
+        };
+      }
 
-    // ── Ingredientes sem quantidade (ou sem ingredientes) ──
-    // Em vídeos longos a pessoa fala as quantidades aos poucos, enquanto cozinha, e a
-    // IA às vezes lista só "Ovos, Óleo...". Nesse caso a lista é refeita a partir da
-    // TRANSCRIÇÃO da fala, onde "4 ovos" e "meia xícara de óleo" estão escritos.
-    const elapsedSoFar = Date.now() - startTime;
-    const qty = ingredientsWithoutQuantity(recipeData);
-    const needsFix = qty.total === 0
-      || (isLongVideo ? qty.missing > 0 : qty.missing / qty.total > 0.5);
-    if (needsFix && elapsedSoFar < 220000) {
-      console.warn(`[Gemini] ⚠️  Ingredientes: ${qty.total} itens, ${qty.missing} sem quantidade — refazendo a lista pela transcrição`);
-      const fixStart = Date.now();
-      try {
-        // Fonte do reparo: as frases que a própria IA anotou (texto, pedido leve). Se ela
-        // não anotou nada, transcreve a fala do vídeo.
-        const falas = (recipeData.falas_ingredientes || []).filter(Boolean);
-        const transcript = falas.length >= 2
-          ? falas.join('\n')
-          : await (transcriptPromise || transcribeSpeech(contentParts[0]).catch(() => ''));
-        // Sem transcrição (falhou): a IA olha o vídeo de novo, só atrás dos ingredientes.
-        const source = transcript
-          ? `--- FALAS DO VÍDEO (transcrição) ---\n${transcript}`
-          : '--- A FONTE É O VÍDEO ACIMA: assista e ouça ele INTEIRO ---';
-        const ingResponse = await callGeminiWithRetry(() => ai.models.generateContent({
-          model: MODEL,
-          contents: [{ role: 'user', parts: [...(transcript ? [] : [contentParts[0]]), { text:
-`Monte a lista COMPLETA de ingredientes da receita "${recipeData.titulo}" com a QUANTIDADE EXATA de cada um, como foi dita no vídeo (ex: "4 ovos", "1/2 xícara de óleo", "1/2 colher de sopa de sal", "450 g de polvilho doce").
-- Procure no conteúdo inteiro: a quantidade pode ser dita em qualquer momento (às vezes depois, ao colocar o ingrediente).
-- Se a pessoa disser a quantidade aos poucos (ex: "mais um pouco"), use o total que ela disser; se não disser, use "A gosto" ou "Quantidade não especificada".
-- Não invente ingrediente nem quantidade. Estime as calorias (kcal) de cada ingrediente pela quantidade.
+      // ── Reparo de ingredientes sem quantidade (agora multilíngue) ──
+      const elapsedSoFar = Date.now() - startTime;
+      const qty = ingredientsWithoutQuantity(recipeData);
+      const needsFix = qty.total === 0
+        || (isLongVideo ? qty.missing > 0 : qty.missing / qty.total > 0.5);
+
+      if (needsFix && elapsedSoFar < 220000) {
+        console.warn(`[Gemini] ⚠️  Ingredientes: ${qty.total} itens, ${qty.missing} sem quantidade — refazendo lista`);
+        const fixStart = Date.now();
+        try {
+          const falas = (recipeData.falas_ingredientes || []).filter(Boolean);
+          const transcript = falas.length >= 2
+            ? falas.join('\n')
+            : await transcribeSpeech(contentParts[0]).catch(() => '');
+          const source = transcript
+            ? `--- VIDEO TRANSCRIPT ---\n${transcript}`
+            : '--- SOURCE IS THE VIDEO ABOVE: watch and listen carefully to the entire video ---';
+
+          const ingResponse = await callGeminiWithRetry(() => ai.models.generateContent({
+            model: MODEL,
+            contents: [{
+              role: 'user',
+              parts: [
+                ...(transcript ? [] : [contentParts[0]]),
+                {
+                  text: `Build the COMPLETE ingredients list for "${recipeData.titulo}" in ${locale.languageName}, with exact quantities converted to ${locale.country} units (${locale.unitLabel}), e.g. ${locale.exampleIngredients}.
+- Check the entire content: quantities may be mentioned later while cooking.
+- If a quantity was truly never mentioned, use "${locale.toTaste}" or "${locale.unspecifiedQty}".
+- Do NOT invent ingredients or quantities. Estimate calories (kcal) per ingredient.
 
 ${source}
-${mediaData.description ? `\n--- LEGENDA DO VÍDEO ---\n${mediaData.description}\n` : ''}
---- MODO DE PREPARO JÁ EXTRAÍDO ---
-${JSON.stringify(recipeData.modo_preparo)}` }] }],
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            responseMimeType: "application/json",
-            responseSchema: INGREDIENTS_SCHEMA,
-            mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
-            thinkingConfig: { thinkingBudget: transcript ? 1024 : 2048 },
-            temperature: 0,
-            maxOutputTokens: 8192
+${mediaData.description ? `\n--- VIDEO CAPTION ---\n${mediaData.description}\n` : ''}
+--- EXTRACTED STEPS ---
+${JSON.stringify(recipeData.modo_preparo)}`
+                }
+              ]
+            }],
+            config: {
+              systemInstruction,
+              responseMimeType: "application/json",
+              responseSchema: INGREDIENTS_SCHEMA,
+              mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
+              thinkingConfig: { thinkingBudget: transcript ? 1024 : 2048 },
+              temperature: 0,
+              maxOutputTokens: 8192
+            }
+          }));
+
+          const ingData = safeParseJson(ingResponse.text);
+          const newQty = ingredientsWithoutQuantity(ingData);
+          if (newQty.total > 0 && (qty.total === 0 || newQty.missing < qty.missing)) {
+            recipeData.ingredientes = ingData.ingredientes;
+            if (ingData.calorias_totais) recipeData.calorias_totais = ingData.calorias_totais;
+            console.log(`[Gemini] ✅ Lista refeita: ${newQty.total} itens, ${newQty.missing} sem quantidade (${((Date.now() - fixStart) / 1000).toFixed(1)}s)`);
           }
-        }));
-        const ingData = JSON.parse(ingResponse.text);
-        const newQty = ingredientsWithoutQuantity(ingData);
-        console.log(`[Gemini] Lista refeita: ${(ingData.ingredientes || []).flatMap(sec => (sec.itens || []).map(i => i.descricao)).join(' | ')}`);
-        if (newQty.total > 0 && (qty.total === 0 || newQty.missing < qty.missing)) {
-          recipeData.ingredientes = ingData.ingredientes;
-          if (ingData.calorias_totais) recipeData.calorias_totais = ingData.calorias_totais;
-          console.log(`[Gemini] ✅ Lista refeita: ${newQty.total} itens, ${newQty.missing} sem quantidade (${((Date.now() - fixStart) / 1000).toFixed(1)}s)`);
-        } else {
-          console.warn(`[Gemini] ⚠️  Lista refeita não ficou melhor (${newQty.total} itens, ${newQty.missing} sem quantidade) — mantendo a primeira`);
+        } catch (fixErr) {
+          console.warn(`[Gemini] ⚠️  Falha ao refazer os ingredientes: ${fixErr.message}`);
         }
-      } catch (fixErr) {
-        console.warn(`[Gemini] ⚠️  Falha ao refazer os ingredientes: ${fixErr.message}`);
       }
+
+      normalizeRecipe(recipeData, locale);
+
+      const author = authorFromUrl(url) || mediaData.author;
+      if (author) {
+        recipeData.creditos_autor = author.startsWith('@') ? author : `@${author}`;
+      }
+
+      setCachedRecipe(url, locale.code, recipeData);
+
+      const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+      console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s, gemini: ${geminiElapsed}s, locale: ${locale.code})\n`);
+
+      return { ok: true, data: recipeData };
+    } finally {
+      if (uploadedFileUri) scheduleUploadedFileCleanup(uploadedFileUri);
     }
-    transcriptPromise = null;
+  })();
 
-    normalizeRecipe(recipeData);
+  inflightUrls.set(inflightKey, taskPromise);
 
-    // Adicionar créditos do autor
-    const author = authorFromUrl(url) || mediaData.author;
-    if (author) {
-      recipeData.creditos_autor = author.startsWith('@') ? author : `@${author}`;
+  try {
+    const result = await taskPromise;
+    if (result.ok) {
+      const updatedQuota = recordQuotaUsage(req, res, tzOffset, quotaUrlKey);
+      return res.json({ ...result.data, _quota: updatedQuota });
     }
-
-    // Armazenar no cache
-    setCachedRecipe(url, recipeData);
-
-    const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s, gemini: ${geminiElapsed}s)\n`);
-
-    res.json(recipeData);
-
+    return res.status(result.status || 400).json(result.body);
   } catch (error) {
     console.error('[Error] ❌ Erro ao processar URL:', error.message || error);
     if (error.stack) console.error('[Error] Stack:', error.stack);
 
-    let userError = 'Ocorreu um erro interno ao processar a receita. Tente novamente.';
     let errorCode = 'INTERNAL_ERROR';
     const msg = error.message || '';
 
     if (error.isDailyQuota) {
-      userError = 'O limite de uso da IA foi atingido. Tente novamente mais tarde.';
       errorCode = 'AI_DAILY_LIMIT';
       console.error('[Gemini] ❌ TODAS AS CHAVES NO LIMITE — adicione mais chaves em GEMINI_API_KEYS');
     } else if (msg.includes('timeout') || msg.includes('ETIMEDOUT') || msg.includes('ECONNABORTED')) {
-      userError = 'O processamento excedeu o tempo limite. Vídeos muito longos podem não ser suportados. Tente com um vídeo mais curto ou tente novamente.';
       errorCode = 'TIMEOUT';
     } else if (msg.includes('Unterminated string') || msg.includes('JSON') || msg.includes('Unexpected token')) {
-      userError = 'A receita gerada foi muito longa e foi cortada. Tente novamente — normalmente funciona na segunda tentativa.';
       errorCode = 'AI_TRUNCATED';
     } else if (msg.includes('503') || msg.includes('429') || msg.includes('overloaded') || msg.includes('RESOURCE_EXHAUSTED')) {
-      userError = 'O serviço de IA está temporariamente sobrecarregado. Aguarde alguns segundos e tente novamente.';
       errorCode = 'AI_OVERLOADED';
     } else if (msg.includes('SAFETY') || msg.includes('blocked')) {
-      userError = 'O conteúdo do vídeo foi bloqueado pelo filtro de segurança da IA. Tente com outro vídeo.';
       errorCode = 'SAFETY_BLOCKED';
     } else if (msg.includes('File API') || msg.includes('upload')) {
-      userError = 'Não foi possível processar o vídeo. O arquivo pode ser muito grande. Tente com um vídeo mais curto.';
       errorCode = 'UPLOAD_FAILED';
     }
 
     res.status(500).json({
-      error: userError,
+      error: getLocalizedError(locale.code, errorCode),
       errorCode,
       details: error.message
     });
   } finally {
-    inflightUrls.delete(url);
+    inflightUrls.delete(inflightKey);
   }
 });
 
 app.post('/api/recipe/text', async (req, res) => {
-  const { text } = req.body;
-  if (!text) return res.status(400).json({ error: "Texto é obrigatório." });
+  const { text, locale: rawLocale, tzOffset = 0 } = req.body || {};
+  const locale = resolveLocale(rawLocale);
+  if (!text) return res.status(400).json({ error: getLocalizedError(locale.code, 'INVALID_INPUT') });
+
+  const quotaStatus = getQuotaStatus(req, tzOffset);
+  if (!quotaStatus.allowed) {
+    return res.status(429).json({
+      error: getLocalizedError(locale.code, 'DAILY_LIMIT_REACHED'),
+      errorCode: 'DAILY_LIMIT_REACHED',
+      quota: publicQuotaShape(quotaStatus)
+    });
+  }
 
   try {
     const startTime = Date.now();
-    console.log(`\n[Text] Processando texto (${text.length} chars)...`);
+    console.log(`\n[Text] Processando texto (${text.length} chars, ${locale.code})...`);
 
     const response = await callGeminiWithRetry(() => ai.models.generateContent({
       model: MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: `Extraia a receita do texto abaixo. Ingredientes e modo de preparo devem vir SOMENTE do texto. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.\n\n${text}` }
-          ]
-        }
-      ],
+      contents: [{
+        role: 'user',
+        parts: [{
+          text: `Extract the recipe from the text below into ${locale.languageName}, adapting all measurements and temperatures to ${locale.country} (${locale.unitLabel}). Extract ingredients and steps ONLY from the text; estimate calories (kcal) per ingredient.\n\n${text}`
+        }]
+      }],
       config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
+        systemInstruction: buildSystemInstruction(locale),
         responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
+        responseSchema: FAST_RECIPE_SCHEMA,
         thinkingConfig: { thinkingBudget: 0 },
         temperature: 0,
         maxOutputTokens: 4000
       }
     }));
 
-    let textResponse = response.text;
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`[Gemini] ✅ Resposta em ${elapsed}s`);
+    console.log(`[Gemini] ✅ Texto processado em ${elapsed}s`);
 
-    const recipeData = JSON.parse(textResponse);
-    res.json(recipeData);
-
+    const recipeData = safeParseJson(response.text);
+    normalizeRecipe(recipeData, locale);
+    const updatedQuota = recordQuotaUsage(req, res, tzOffset);
+    res.json({ ...recipeData, _quota: updatedQuota });
   } catch (error) {
     console.error('Error processing text:', error);
-    res.status(500).json({ error: 'Falha ao processar o texto e gerar a receita.', details: error.message });
+    res.status(500).json({
+      error: getLocalizedError(locale.code, 'INTERNAL_ERROR'),
+      errorCode: 'INTERNAL_ERROR',
+      details: error.message
+    });
   }
 });
 
