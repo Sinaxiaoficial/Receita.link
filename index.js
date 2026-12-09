@@ -190,7 +190,7 @@ O conteúdo pode vir de MÚLTIPLAS fontes: áudio/narração do vídeo, texto vi
 ## REGRAS ABSOLUTAS CONTRA ALUCINAÇÃO (NUNCA VIOLE)
 1. NUNCA invente, crie, suponha ou "complete" ingredientes, quantidades ou passos que NÃO foram explicitamente ditos, mostrados ou escritos na legenda.
 2. Se você não tem certeza sobre um ingrediente ou quantidade, use "A gosto" ou "Quantidade não especificada" — NUNCA invente um valor.
-3. Se o vídeo E a legenda NÃO contiverem uma receita (ex: apenas música sem narração, texto culinário ou legenda com receita), retorne apenas o campo "erro".
+3. Muitos vídeos de receita NÃO têm fala nem texto: só música de fundo e as mãos preparando a comida. Isso É uma receita. Nesse caso, liste os ingredientes que aparecem na tela (com "Quantidade não especificada" se a quantidade não for dita nem mostrada) e descreva os passos que são mostrados. Só preencha o campo "erro" se o vídeo claramente NÃO mostrar nenhum preparo de comida (ex: dança, propaganda, vídeo de outro assunto). Na dúvida, extraia a receita.
 4. Seja conciso e direto no modo de preparo. Não adicione textos enrolados, vá direto ao ponto (isso acelera a extração).
 5. O título DEVE ser extraído do vídeo ou da legenda. Se não mencionado, descreva de forma direta (ex: "Bolo de Chocolate").
 6. Para ingredientes, quantidades e modo de preparo: extraia SOMENTE o que é explicitamente dito, mostrado ou escrito na legenda. Para calorias (kcal), você PODE estimar com base em valores nutricionais padrão — mas NUNCA invente ingredientes ou passos.
@@ -201,7 +201,7 @@ O conteúdo pode vir de MÚLTIPLAS fontes: áudio/narração do vídeo, texto vi
 const RECIPE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
-    erro: { type: Type.STRING, description: "Preencha apenas se não houver receita no conteúdo. Deixe vazio ou omita se for sucesso." },
+    erro: { type: Type.STRING, description: "Deixe vazio. Preencha SOMENTE se o vídeo claramente não mostrar nenhum preparo de comida. Vídeo só com música mostrando o preparo É receita." },
     falas_ingredientes: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
@@ -249,7 +249,7 @@ const RECIPE_SCHEMA = {
   // As "falas" vêm primeiro: a IA anota o que foi dito sobre cada ingrediente e quantidade
   // e só depois escreve o modo de preparo e a lista. Tudo no MESMO pedido (a chave do
   // Gemini tem limite de pedidos por dia, então não dá para gastar pedidos extras).
-  propertyOrdering: ['erro', 'titulo', 'rendimento', 'falas_ingredientes', 'modo_preparo', 'ingredientes', 'calorias_totais']
+  propertyOrdering: ['titulo', 'rendimento', 'falas_ingredientes', 'modo_preparo', 'ingredientes', 'calorias_totais', 'erro']
 };
 
 const INGREDIENTS_SCHEMA = {
@@ -831,7 +831,13 @@ async function extractRecipeFromCaption(description, author) {
     const hasSteps = textResult.modo_preparo
       && textResult.modo_preparo.some(sec => sec.passos && sec.passos.length > 0);
 
-    if (!textResult.erro && textResult.titulo && hasIngredients && hasSteps) {
+    // Legenda fraca (ex: "Mini pizza com 2 ingredientes" e só 1 ingrediente sem quantidade):
+    // não serve sozinha — usa o vídeo para completar.
+    const itens = (textResult.ingredientes || []).flatMap(sec => (sec && sec.itens) || []);
+    const semQtd = itens.filter(it => !QTY_RE.test(it.descricao || '') || /quantidade não/i.test(it.descricao || '')).length;
+    const legendaCompleta = itens.length >= 2 && semQtd / itens.length <= 0.5;
+
+    if (!textResult.erro && textResult.titulo && hasIngredients && hasSteps && legendaCompleta) {
       normalizeRecipe(textResult);
       if (author) {
         textResult.creditos_autor = author.startsWith('@') ? author : `@${author}`;
@@ -1165,7 +1171,17 @@ app.post('/api/recipe/url', async (req, res) => {
       }
       const ok = recipeData && !(recipeData.erro && !hasSteps(recipeData))
         && Array.isArray(recipeData.modo_preparo) && hasSteps(recipeData);
-      if (ok || (recipeData && recipeData.erro && !hasSteps(recipeData))) break;
+      const disseSemReceita = recipeData && recipeData.erro && !hasSteps(recipeData);
+      // A IA disse "não tem receita", mas a legenda/título é de culinária (ex: vídeo só com
+      // música mostrando o preparo): pede de novo UMA vez, avisando que é receita.
+      const pareceCulinaria = /receit|recipe|culin|cozinh|ingredient|bolo|pudim|torta|doce|salgad|massa|frango|carne|pão|lanche|sobremesa|jantar|almoço|airfryer|air fryer/i
+        .test(`${mediaData.description || ''} ${mediaData.title || ''}`);
+      if (disseSemReceita && tentativa === 1 && pareceCulinaria) {
+        console.warn(`[Gemini] ⚠️  IA disse "sem receita" (${recipeData.erro}) num vídeo de culinária — pedindo de novo`);
+        contentParts.push({ text: 'ATENÇÃO: este vídeo É de uma receita (a legenda confirma). Mesmo que não tenha fala nem texto, descreva os ingredientes que aparecem e os passos mostrados. Não preencha o campo "erro".' });
+        continue;
+      }
+      if (ok || disseSemReceita) break;
       console.warn(`[Gemini] ⚠️  Resposta incompleta (tentativa ${tentativa}/2): fim=${response.candidates?.[0]?.finishReason} campos=${recipeData ? Object.keys(recipeData).join(',') : 'JSON inválido'} início=${raw.slice(0, 200).replace(/\s+/g, ' ')}`);
       if (Date.now() - startTime > 200000) break;
     }
