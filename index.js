@@ -363,7 +363,8 @@ const QTY_RE = /\d|½|¼|¾|⅓|⅔|\bmei[ao]\b|\bum\b|\buma\b|\bdois\b|\bduas\b
 // Quantos ingredientes vieram SEM quantidade (ex: "Ovos" em vez de "4 ovos").
 function ingredientsWithoutQuantity(recipe) {
   const items = (recipe?.ingredientes || []).flatMap(sec => (sec && sec.itens) || []);
-  return { total: items.length, missing: items.filter(it => !QTY_RE.test(it.descricao || '')).length };
+  // "quantidade não especificada" conta como SEM quantidade: assim a lista é refeita pela fala do vídeo.
+  return { total: items.length, missing: items.filter(it => !QTY_RE.test(it.descricao || '') || /quantidade n[ãa]o/i.test(it.descricao || '')).length };
 }
 
 // "2865" → "2865 kcal" (a tela mostrava o total sem a unidade).

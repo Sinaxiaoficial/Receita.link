@@ -230,3 +230,22 @@ test('YouTube pela IA usa menos quadros por segundo', async () => {
   const part = geminiCalls[0].contents[0].parts.find(p => p.fileData);
   assert.equal(part.videoMetadata.fps, 0.5);
 });
+
+test('itens com "quantidade não especificada" disparam a correção pela fala', async () => {
+  geminiCalls.length = 0;
+  const original = geminiAnswer;
+  geminiAnswer = req => {
+    if (!JSON.stringify(req.contents).includes('Monte a lista COMPLETA')) {
+      return JSON.stringify({ titulo: 'Frango', falas_ingredientes: ['meia xícara de óleo', 'duas colheres de páprica'],
+        ingredientes: [{ secao: 'Tempero', itens: [{ descricao: 'Óleo (quantidade não especificada)' }, { descricao: 'Páprica (quantidade não especificada)' }, { descricao: '1 frango' }] }],
+        modo_preparo: [{ secao: 'Preparo', passos: ['Tempere.', 'Asse.'] }] });
+    }
+    return JSON.stringify({ ingredientes: [{ secao: 'Tempero', itens: [{ descricao: '1/2 xícara de óleo' }, { descricao: '2 colheres de sopa de páprica' }, { descricao: '1 frango' }] }] });
+  };
+  ytInfo = null;
+  const r = await post('https://www.youtube.com/watch?v=qtdqtdqtd12');
+  geminiAnswer = original;
+  assert.equal(r.status, 200);
+  const ings = r.body.ingredientes.flatMap(s => s.itens.map(i => i.descricao));
+  assert.ok(ings.includes('1/2 xícara de óleo'), ings.join(' | '));
+});
