@@ -78,6 +78,7 @@ test('YouTube: receita escrita na descrição é lida SEM chamar a IA', async ()
   assert.match(page.text, /Canal Doce/);
   assert.match(page.text, /adsbygoogle/);
   assert.match(page.text, /Peça a remoção/);
+  assert.match(page.text, /Dicas para fazer esta receita/);
 
   const list = await get('/receitas');
   assert.match(list.text, new RegExp(r.body.slug));
@@ -158,4 +159,19 @@ test('páginas fixas, robots, ads.txt e config', async () => {
   assert.equal((await get('/receita/nao-existe-abc123')).status, 404);
   const cfg = JSON.parse((await get('/api/config')).text);
   assert.equal(cfg.adsenseClient, 'ca-pub-1234567890123456');
+});
+
+test('todos os guias abrem, têm Leia também e estão no sitemap', async () => {
+  const { GUIAS } = require('../content/guias');
+  assert.ok(GUIAS.length >= 20);
+  const map = (await get('/sitemap.xml')).text;
+  for (const g of GUIAS) {
+    const r = await get(`/guias/${g.slug}`);
+    assert.equal(r.status, 200, g.slug);
+    assert.match(r.text, /Leia também/);
+    assert.ok(map.includes(`/guias/${g.slug}`), g.slug);
+    // links internos dos guias apontam para guias que existem
+    for (const m of g.html.matchAll(/href="\/guias\/([^"]+)"/g)) assert.ok(GUIAS.some(x => x.slug === m[1]), `link quebrado ${m[1]} em ${g.slug}`);
+  }
+  assert.match((await get('/privacidade')).text, /ANPD/);
 });

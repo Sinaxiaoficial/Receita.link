@@ -21,10 +21,13 @@
 3. YouTube: legenda do vídeo, se existir; senão o Gemini assiste pelo link.
 4. Instagram/Facebook: só vídeos públicos, sem login. Se a legenda não tem a receita e o vídeo não pode ser baixado, o site avisa e **não inventa** passos.
 
-## Cuidados com o AdSense (honesto)
-- O Google pode recusar sites cheios de páginas que só reescrevem vídeos de terceiros ("conteúdo de pouco valor"). O site tem 4 guias originais, mas o ideal é publicar mais textos próprios (guias, dicas) e deixar poucas páginas de receita no Google no começo.
-- Pedidos de remoção de criadores devem ser atendidos rápido (e-mail em `CONTACT_EMAIL`).
-- Textos de Privacidade e Termos são modelos; vale uma revisão jurídica.
+## Antes de pedir a análise do AdSense
+- O site já tem 20 guias próprios (cerca de 8.700 palavras), Sobre, Contato, Privacidade, Termos e Perguntas frequentes.
+- Use o site por alguns dias e gere umas 10 a 20 receitas, para a lista de receitas não ficar vazia.
+- Cadastre o site no Google Search Console e envie o endereço `/sitemap.xml`.
+- Peça a análise só depois que o domínio próprio estiver funcionando com HTTPS.
+- O Google pode recusar sites com muitas páginas que só reescrevem vídeos de terceiros. Por isso cada receita traz crédito, link do vídeo, pedido de remoção e dicas dos guias. Se for recusado por "conteúdo de pouco valor", coloque `INDEX_RECIPE_PAGES=false`, escreva mais alguns guias e peça de novo.
+- Responda rápido a pedidos de remoção de criadores (e-mail em `CONTACT_EMAIL`).
 
 ## Testes
-`npm test` (32 testes, sem internet e sem gastar Gemini).
+`npm test` (33 testes, sem internet e sem gastar Gemini).

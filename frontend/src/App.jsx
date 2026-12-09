@@ -365,6 +365,15 @@ function App() {
               </ol>
               <p>Quando o criador já escreveu a receita na legenda, ela é lida na hora. Quando não escreveu, uma inteligência artificial assiste ao vídeo e anota o que foi dito e mostrado, sem inventar ingredientes. Confira sempre quantidades e tempos antes de cozinhar.</p>
               <p>Quer dicas de cozinha? Veja nossos <a href="/guias" className="text-blue-600 font-semibold hover:underline">guias</a> e as <a href="/receitas" className="text-blue-600 font-semibold hover:underline">receitas já escritas</a>.</p>
+              <h2 className="text-2xl font-bold text-slate-900 pt-6">Guias mais lidos</h2>
+              <ul className="space-y-2">
+                <li><a href="/guias/arroz-soltinho-como-acertar-o-ponto" className="text-blue-600 hover:underline">Arroz soltinho: como acertar o ponto todo dia</a></li>
+                <li><a href="/guias/por-que-o-bolo-sola-ou-afunda" className="text-blue-600 hover:underline">Por que o bolo sola ou afunda no meio</a></li>
+                <li><a href="/guias/temperatura-do-forno-baixo-medio-alto" className="text-blue-600 hover:underline">Forno baixo, médio ou alto: quantos graus é cada um?</a></li>
+                <li><a href="/guias/como-adaptar-receitas-para-air-fryer" className="text-blue-600 hover:underline">Como adaptar receitas de forno para a air fryer</a></li>
+                <li><a href="/guias/medidas-de-cozinha-xicara-colher-gramas-e-mililitros" className="text-blue-600 hover:underline">Medidas de cozinha: xícara, colher, gramas e mililitros</a></li>
+                <li><a href="/guias/perguntas-frequentes-receita-link" className="text-blue-600 hover:underline">Perguntas frequentes</a></li>
+              </ul>
             </section>
 
              {loading && (
@@ -559,6 +568,7 @@ function App() {
           <nav className="flex flex-wrap justify-center gap-x-5 gap-y-2 font-semibold">
             <a href="/receitas" className="hover:text-blue-600">Receitas</a>
             <a href="/guias" className="hover:text-blue-600">Guias</a>
+            <a href="/guias/perguntas-frequentes-receita-link" className="hover:text-blue-600">Perguntas frequentes</a>
             <a href="/sobre" className="hover:text-blue-600">Sobre</a>
             <a href="/contato" className="hover:text-blue-600">Contato</a>
             <a href="/privacidade" className="hover:text-blue-600">Política de Privacidade</a>

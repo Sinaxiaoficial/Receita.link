@@ -187,4 +187,36 @@ const GUIAS = [
   }
 ];
 
-module.exports = { GUIAS };
+// Guias extras (arquivo separado só para não ficar um arquivo gigante)
+const { GUIAS2 } = require('./guias2');
+GUIAS.push(...GUIAS2);
+
+// Palavras de uma receita que indicam qual guia ajuda (aparece na página da receita).
+const TEMAS = [
+  [/\bbolo|cupcake|muffin/i, 'por-que-o-bolo-sola-ou-afunda'],
+  [/air ?fryer|fritadeira/i, 'como-adaptar-receitas-para-air-fryer'],
+  [/\barroz|risoto/i, 'arroz-soltinho-como-acertar-o-ponto'],
+  [/feij[aã]o|lentilha|gr[aã]o-de-bico/i, 'feijao-na-panela-de-pressao-tempo-e-seguranca'],
+  [/brigadeiro|beijinho|leite condensado/i, 'brigadeiro-ponto-certo'],
+  [/pudim|flan/i, 'pudim-de-leite-sem-furinhos'],
+  [/\bp[aã]o\b|p[aã]es|fermento biol[oó]gico|pizza|focaccia/i, 'massa-de-pao-caseiro-sova-e-fermentacao'],
+  [/frango|carne|bife|porco|lombo|hamb[uú]rguer|picanha|peixe/i, 'ponto-de-carne-e-frango-temperatura-interna'],
+  [/\bovos? (cozidos?|poch[eê])|ovo cozido/i, 'ovo-cozido-mole-e-poche-tempo-certo'],
+  [/forno|assad/i, 'temperatura-do-forno-baixo-medio-alto'],
+  [/marmita|congel/i, 'como-congelar-comida-e-marmitas']
+];
+
+function guiasParaReceita(texto, max = 3) {
+  const out = [];
+  for (const [re, slug] of TEMAS) {
+    if (out.length >= max) break;
+    if (re.test(texto)) { const g = GUIAS.find(x => x.slug === slug); if (g && !out.includes(g)) out.push(g); }
+  }
+  for (const slug of ['medidas-de-cozinha-xicara-colher-gramas-e-mililitros', 'substituicoes-de-ingredientes-quando-falta-algo', 'conservar-sobras-e-cozinhar-com-seguranca']) {
+    if (out.length >= max) break;
+    const g = GUIAS.find(x => x.slug === slug); if (g && !out.includes(g)) out.push(g);
+  }
+  return out;
+}
+
+module.exports = { GUIAS, guiasParaReceita };
