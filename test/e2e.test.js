@@ -175,3 +175,20 @@ test('todos os guias abrem, têm Leia também e estão no sitemap', async () => 
   }
   assert.match((await get('/privacidade')).text, /ANPD/);
 });
+
+test('links e lixo da legenda não vão para a página pública', async () => {
+  fbInfo = { caption: DESC.replace('1. Misture o polvilho com o sal.', '1. Misture o polvilho com o sal. Compre em https://spam.exemplo/promo agora.'), author: 'Pagina', title: '', videoUrl: '' };
+  const r = await post('https://www.facebook.com/reel/9999999999999');
+  assert.equal(r.status, 200);
+  assert.ok(!JSON.stringify(r.body).includes('spam.exemplo'));
+  const page = await get(r.body.url_pagina);
+  assert.ok(!page.text.includes('spam.exemplo'));
+});
+
+test('YouTube bloqueado: mesmo assim a IA abre o vídeo pelo link', async () => {
+  geminiCalls.length = 0;
+  ytInfo = null;
+  const r = await post('https://youtu.be/zzzzzzzzzzz');
+  assert.equal(r.status, 200);
+  assert.ok(geminiCalls[0].contents[0].parts.some(p => p.fileData && /zzzzzzzzzzz/.test(p.fileData.fileUri)));
+});

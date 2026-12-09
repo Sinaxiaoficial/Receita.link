@@ -28,6 +28,17 @@ function getRandomUserAgent() {
 }
 
 const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Strict-Transport-Security': 'max-age=63072000; includeSubDomains'
+  });
+  next();
+});
 app.use(express.json({ limit: '20kb' }));
 
 // ========================================================================
@@ -60,8 +71,15 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+// IP de quem pediu. Na Vercel, "x-vercel-forwarded-for" e "x-real-ip" são escritos pela
+// própria Vercel (o visitante não consegue falsificar). IPv6: conta pelo bloco /64, porque
+// uma mesma casa/servidor recebe milhares de IPv6 e poderia trocar de IP a cada pedido.
 function clientIp(req) {
-  return String(req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || 'desconhecido').trim();
+  const raw = String(req.headers['x-vercel-forwarded-for'] || req.headers['x-real-ip']
+    || String(req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || 'desconhecido')
+    .split(',')[0].trim().replace(/^::ffff:/, '');
+  if (raw.includes(':')) return raw.split(':').slice(0, 4).join(':') + '::/64';
+  return raw;
 }
 const LIMITE_HORA = Number(process.env.LIMITE_POR_IP_HORA) || 20;
 const LIMITE_DIA = Number(process.env.LIMITE_POR_IP_DIA) || 60;
@@ -72,10 +90,10 @@ async function checkLimits(req) {
   const ip = clientIp(req);
   const hoje = new Date().toISOString().slice(0, 10);
   const hora = new Date().toISOString().slice(0, 13);
-  const [porHora, porDia, total] = await Promise.all([
-    store.hit(`lim:h:${hora}:${ip}`, 3600),
-    store.hit(`lim:d:${hoje}:${ip}`, 86400),
-    store.hit(`lim:t:${hoje}`, 86400)
+  const [porHora, porDia, total] = await store.hits([
+    [`lim:h:${hora}:${ip}`, 3600],
+    [`lim:d:${hoje}:${ip}`, 86400],
+    [`lim:t:${hoje}`, 86400]
   ]);
   if (porHora > LIMITE_HORA || porDia > LIMITE_DIA) {
     console.warn(`[Limite] 🚫 IP ${ip}: ${porHora}/h, ${porDia}/dia`);
@@ -868,7 +886,7 @@ async function extractRecipeFromCaption(description, author, label = 'um vídeo 
   // 1º: leitura por regras, SEM IA (grátis). Só vale se a legenda já traz ingredientes e passos claros.
   if (process.env.DISABLE_TEXT_PARSER !== '1') {
     try {
-      const parsed = parseRecipeText(description, {});
+      const parsed = parseRecipeText(String(description).slice(0, 20000), {});
       if (parsed) {
         const q = ingredientsWithoutQuantity(parsed);
         if (q.total >= 2 && q.missing / q.total <= 0.5) {
@@ -972,6 +990,8 @@ async function fetchTikTokPageDuration(url) {
  * Se a receita já estiver no cache, devolve a receita direto.
  */
 app.post('/api/recipe/info', async (req, res) => {
+  const [n] = await store.hits([[`lim:i:${new Date().toISOString().slice(0, 13)}:${clientIp(req)}`, 3600]]);
+  if (n > 120) return res.json({ duration: null, longVideo: false });
   let url = cleanTikTokUrl(typeof req.body?.url === 'string' ? req.body.url.slice(0, 2000) : '');
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
   // Só o TikTok informa a duração de antemão; as outras redes seguem direto.
@@ -1120,8 +1140,9 @@ async function fetchOtherMedia(url, startTime, source, res) {
 
   if (p === 'youtube') {
     if (!source.id) throw coded('Link do YouTube inválido. Cole o endereço de um vídeo (youtube.com/watch, youtu.be ou Shorts).', 'INVALID_URL');
-    const yt = await getYouTubeInfo(source.id);
-    if (!yt) throw coded('Não foi possível ler esse vídeo do YouTube agora. Confira se ele é público e tente de novo.', 'DOWNLOAD_FAILED');
+    // Sem dados da página (o YouTube às vezes bloqueia servidores): o Gemini abre o vídeo
+    // sozinho pelo link, então seguimos mesmo assim.
+    const yt = (await getYouTubeInfo(source.id)) || { title: '', author: '', description: '', durationSeconds: 0, captionTracks: [] };
     const author = yt.author || '';
     if (await tryText(yt.description, author)) return { done: true };
     if (yt.isPrivate) throw coded('Esse vídeo do YouTube é privado.', 'DOWNLOAD_FAILED');
@@ -1173,6 +1194,34 @@ async function fetchOtherMedia(url, startTime, source, res) {
 /**
  * Último passo de toda receita: guarda (para ter página própria), põe no cache e responde.
  */
+function recipeKey(source, url) {
+  return source.platform === 'tiktok' ? `tiktok:${getCacheKey(url)}` : canonicalKey(source);
+}
+
+// A receita vira página pública do site: limita tamanhos e tira links (evita spam e
+// textos estranhos vindos de legendas de terceiros).
+function sanitizeRecipe(recipe) {
+  const clean = (v, max) => String(v == null ? '' : v)
+    .replace(/https?:\/\/\S+|www\.\S+/gi, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/\s{2,}/g, ' ').trim().slice(0, max);
+  recipe.titulo = clean(recipe.titulo, 150) || 'Receita';
+  for (const k of ['rendimento', 'calorias_totais']) if (recipe[k]) recipe[k] = clean(recipe[k], 80);
+  recipe.ingredientes = (Array.isArray(recipe.ingredientes) ? recipe.ingredientes : []).slice(0, 15).map(sec => ({
+    ...sec,
+    secao: clean(sec && sec.secao, 100),
+    itens: ((sec && Array.isArray(sec.itens)) ? sec.itens : []).slice(0, 80)
+      .map(i => ({ ...i, descricao: clean(i && i.descricao, 300), ...(i && i.kcal ? { kcal: clean(i.kcal, 40) } : {}) }))
+      .filter(i => i.descricao)
+  }));
+  recipe.modo_preparo = (Array.isArray(recipe.modo_preparo) ? recipe.modo_preparo : []).slice(0, 15).map(sec => ({
+    ...sec,
+    secao: clean(sec && sec.secao, 100),
+    passos: ((sec && Array.isArray(sec.passos)) ? sec.passos : []).slice(0, 80).map(p => clean(p, 1200)).filter(Boolean)
+  }));
+  return recipe;
+}
+
 async function finishRecipe(res, url, source, recipe) {
   const platform = source.platform;
   let autor = String(recipe.creditos_autor || '').trim();
@@ -1181,7 +1230,8 @@ async function finishRecipe(res, url, source, recipe) {
     if (autor) recipe.creditos_autor = autor; else delete recipe.creditos_autor;
   }
   recipe.fonte = { plataforma: platform, url: platform === 'tiktok' ? cleanTikTokUrl(url) : source.url, autor };
-  const key = platform === 'tiktok' ? `tiktok:${getCacheKey(url)}` : canonicalKey(source);
+  const key = recipeKey(source, url);
+  sanitizeRecipe(recipe);
   let result = recipe;
   try {
     const saved = await store.saveRecipe(key, recipe);
@@ -1224,10 +1274,18 @@ app.post('/api/recipe/url', async (req, res) => {
   }
   url = source.platform === 'tiktok' ? await resolveShortUrl(source.url) : source.url;
 
-  // ── Verificar cache ──
+  // ── Verificar cache (memória deste servidor e, depois, o banco) ──
   const cached = getCachedRecipe(url);
   if (cached) {
     return res.json(cached);
+  }
+  // Alguém já gerou esta receita antes (em qualquer servidor): devolve na hora, sem gastar IA.
+  const salva = await store.getByKey(recipeKey(source, url)).catch(() => null);
+  if (salva) {
+    const pronta = { ...salva, url_pagina: `/receita/${salva.slug}` };
+    setCachedRecipe(url, pronta);
+    console.log('[Store] ⚡ Receita já existia — devolvida na hora');
+    return res.json(pronta);
   }
 
   // Pedido repetido do mesmo link (ex.: o celular perdeu a conexao e tentou de novo):

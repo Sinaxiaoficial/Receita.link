@@ -22,6 +22,11 @@
 - Teto do site por dia: `LIMITE_DIARIO_TOTAL` (padrão 1500 receitas novas). Receitas já prontas não contam.
 - Com o banco Upstash ligado, os limites valem para todos os servidores juntos. Sem ele, cada servidor conta separado.
 - `ALLOWED_ORIGINS`: outros endereços que podem usar a API (separados por vírgula), se precisar.
+- O servidor nunca acessa endereços internos (proteção contra SSRF) e limita downloads a 150 MB.
+- Textos das receitas salvas têm tamanho limitado e links removidos (evita spam nas páginas públicas).
+- Cabeçalhos de segurança em todas as páginas (nosniff, proteção contra o site ser aberto dentro de outro, HSTS).
+- Receita já gerada por alguém volta na hora, direto do banco, sem gastar Gemini.
+- Proteção extra contra robôs (opcional): na Vercel, Firewall > ative "Bot Protection" e crie uma regra de limite para `/api/recipe/url`.
 - No Google Cloud, em cada chave: restringir para "Generative Language API", e pôr alerta de orçamento se a conta tiver cobrança ativa.
 
 ## Como cada rede é lida
@@ -39,4 +44,4 @@
 - Responda rápido a pedidos de remoção de criadores (e-mail em `CONTACT_EMAIL`).
 
 ## Testes
-`npm test` (38 testes, sem internet e sem gastar Gemini).
+`npm test` (44 testes, sem internet e sem gastar Gemini).

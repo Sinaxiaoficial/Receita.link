@@ -46,3 +46,21 @@ test('erros não mostram detalhes internos', async () => {
   assert.equal(b.details, undefined);
   assert.equal(b.debug_error, undefined);
 });
+
+test('servidor não acessa endereços internos (SSRF)', async () => {
+  const { isPrivateHost } = require('../lib/http');
+  for (const h of ['localhost', '127.0.0.1', '10.0.0.5', '192.168.1.1', '172.20.0.1', '169.254.169.254', '[::1]', 'fd00::1', '2130706433', 'metadata.google.internal']) {
+    assert.equal(isPrivateHost(h), true, h);
+  }
+  for (const h of ['www.tiktok.com', 'youtube.com', '8.8.8.8', 'v16.tiktokcdn.com']) assert.equal(isPrivateHost(h), false, h);
+  const axios = require('axios');
+  await assert.rejects(axios.get('http://169.254.169.254/latest/meta-data/'), /interno/);
+  await assert.rejects(axios.get('http://127.0.0.1:1/'), /interno/);
+});
+
+test('cabeçalhos de segurança', async () => {
+  const r = await fetch(base + '/sobre');
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(r.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(r.headers.get('x-powered-by'), null);
+});

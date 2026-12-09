@@ -283,10 +283,11 @@ function App() {
 
     try {
       // Lazy-load: carrega apenas quando o usuário clica (economiza ~363KB no bundle inicial)
-      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+      const [{ default: html2canvas }, jspdfMod] = await Promise.all([
         import('html2canvas'),
         import('jspdf'),
       ]);
+      const jsPDF = jspdfMod.jsPDF || jspdfMod.default;
 
       const canvas = await html2canvas(input, {
         scale: 2,
