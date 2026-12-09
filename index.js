@@ -1142,11 +1142,14 @@ async function fetchOtherMedia(url, startTime, source, res) {
     if (!source.id) throw coded('Link do YouTube inválido. Cole o endereço de um vídeo (youtube.com/watch, youtu.be ou Shorts).', 'INVALID_URL');
     // Sem dados da página (o YouTube às vezes bloqueia servidores): o Gemini abre o vídeo
     // sozinho pelo link, então seguimos mesmo assim.
-    const yt = (await getYouTubeInfo(source.id)) || { title: '', author: '', description: '', durationSeconds: 0, captionTracks: [] };
+    const ytRaw = await getYouTubeInfo(source.id);
+    res.locals.mark(ytRaw ? `yt_info_${String(ytRaw.source || '').split(':')[0]}_desc${(ytRaw.description || '').length}_dur${ytRaw.durationSeconds || 0}` : 'yt_info_falhou');
+    const yt = ytRaw || { title: '', author: '', description: '', durationSeconds: 0, captionTracks: [] };
     const author = yt.author || '';
     if (await tryText(yt.description, author)) return { done: true };
     if (yt.isPrivate) throw coded('Esse vídeo do YouTube é privado.', 'DOWNLOAD_FAILED');
     const transcript = await fetchYouTubeTranscript(yt);
+    res.locals.mark(`yt_legenda_${transcript.length}`);
     if (transcript && transcript.length > 200) {
       const text = `${yt.title}\n\n${yt.description || ''}\n\n--- FALA DO VÍDEO (legenda) ---\n${transcript}`.slice(0, 30000);
       if (await tryText(text, author)) return { done: true };
@@ -1240,12 +1243,19 @@ async function finishRecipe(res, url, source, recipe) {
     console.warn(`[Store] ⚠️  Receita não guardada: ${e.message}`);
   }
   setCachedRecipe(url, result);
+  if (res.locals.mark) res.locals.mark('salvo');
   res.json(result);
 }
 
 const inflightUrls = new Map(); // links sendo processados agora
 
 app.post('/api/recipe/url', async (req, res) => {
+  // Tempo de cada etapa vai no cabeçalho Server-Timing (ajuda a achar lentidão; não tem dados sensíveis).
+  const t0 = Date.now();
+  const marks = [];
+  res.locals.mark = name => marks.push(`${String(name).replace(/[^a-z0-9_]/gi, '_')};dur=${Date.now() - t0}`);
+  const sendJson = res.json.bind(res);
+  res.json = body => { if (!res.headersSent) res.set('Server-Timing', marks.join(', ')); return sendJson(body); };
   let { url } = req.body || {};
   if (typeof url !== 'string' || url.length > 2000) url = '';
   if (!url) return res.status(400).json({ error: "URL é obrigatória.", errorCode: 'INVALID_INPUT' });
@@ -1382,9 +1392,11 @@ app.post('/api/recipe/url', async (req, res) => {
 
     // A IA do plano gratuito às vezes devolve uma resposta incompleta (sem título,
     // ingredientes ou passos). Nesse caso pede de novo UMA vez antes de desistir.
+    res.locals.mark(`inicio_ia_${isRemote ? 'link' : Math.round(mediaSizeMB) + 'MB'}`);
     let recipeData = null;
     for (let tentativa = 1; tentativa <= 2; tentativa++) {
       const response = await askRecipe();
+      res.locals.mark(`gemini_tentativa${tentativa}`);
       const raw = String(response.text || '');
       try {
         recipeData = JSON.parse(raw.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''));
@@ -1487,6 +1499,7 @@ ${JSON.stringify(recipeData.modo_preparo)}` }] }],
         if (newQty.total > 0 && (qty.total === 0 || newQty.missing < qty.missing)) {
           recipeData.ingredientes = ingData.ingredientes;
           if (ingData.calorias_totais) recipeData.calorias_totais = ingData.calorias_totais;
+          res.locals.mark('reparo_ingredientes');
           console.log(`[Gemini] ✅ Lista refeita: ${newQty.total} itens, ${newQty.missing} sem quantidade (${((Date.now() - fixStart) / 1000).toFixed(1)}s)`);
         } else {
           console.warn(`[Gemini] ⚠️  Lista refeita não ficou melhor (${newQty.total} itens, ${newQty.missing} sem quantidade) — mantendo a primeira`);
@@ -1496,6 +1509,7 @@ ${JSON.stringify(recipeData.modo_preparo)}` }] }],
       }
     }
     transcriptPromise = null;
+    res.locals.mark('pos_reparo');
 
     normalizeRecipe(recipeData);
 
