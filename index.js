@@ -146,6 +146,7 @@ function classifyGeminiError(err) {
   if ([401, 403].includes(status) || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED|API_KEY_SERVICE_BLOCKED|billing/i.test(msg)) {
     return { kind: 'key', blockMs: 3600e3 };
   }
+  if (err && err.geminiTimeout) return { kind: 'timeout', blockMs: 0 };
   if (status === 503 || /UNAVAILABLE|\b503\b|overloaded|high demand|alta demanda/i.test(msg)) {
     return { kind: 'overloaded', blockMs: 0 };
   }
@@ -210,11 +211,31 @@ async function partsForKey(contents, ki) {
  * Faz o pedido ao Gemini tentando cada chave (e depois cada modelo reserva).
  * Limite/cota ou chave inválida → bloqueia aquela chave por um tempo e passa à próxima.
  */
+// Tempo máximo de UMA tentativa ao Gemini. Sem isso, uma chamada "pendurada" deixava
+// a tela rodando por vários minutos. Estourou → passa ao próximo modelo reserva.
+const GEMINI_ATTEMPT_MS = Number(process.env.GEMINI_ATTEMPT_MS) || 110000;
+function withAttemptTimeout(makeCall) {
+  const ctrl = new AbortController();
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const e = new Error(`Gemini timeout: demorou mais de ${Math.round(GEMINI_ATTEMPT_MS / 1000)}s`);
+      e.geminiTimeout = true;
+      ctrl.abort();
+      reject(e);
+    }, GEMINI_ATTEMPT_MS);
+  });
+  return Promise.race([makeCall(ctrl.signal), limit]).finally(() => clearTimeout(timer));
+}
+
 async function generateWithRotation(request) {
   if (geminiClients.length === 0) throw new Error('Nenhuma chave do Gemini configurada (GEMINI_API_KEYS)');
   let lastErr = null;
   let onlyQuota = true;
+  const startedAt = Date.now();
   for (const model of MODELS) {
+    // Não deixa a pessoa esperando uma eternidade: depois de ~4 min, desiste com aviso claro.
+    if (lastErr && Date.now() - startedAt > 240000) break;
     for (let n = 0; n < geminiClients.length; n++) {
       const ki = (currentKey + n) % geminiClients.length;
       const slot = `${ki}#${model}`;
@@ -225,9 +246,9 @@ async function generateWithRotation(request) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const contents = await partsForKey(request.contents, ki);
-          const response = await geminiClients[ki].models.generateContent({
-            ...request, model, contents, config: adaptConfigForModel(request.config, model)
-          });
+          const response = await withAttemptTimeout(signal => geminiClients[ki].models.generateContent({
+            ...request, model, contents, config: { ...adaptConfigForModel(request.config, model), abortSignal: signal }
+          }));
           if (ki !== currentKey) console.log(`[Gemini] 🔁 Agora usando a chave ${ki + 1}`);
           if (model !== MODELS[0]) console.log(`[Gemini] 🔁 Respondido pelo modelo reserva ${model}`);
           currentKey = ki;
@@ -244,7 +265,7 @@ async function generateWithRotation(request) {
       if (c.kind !== 'quota') onlyQuota = false;
       if (c.blockMs) blockedUntil.set(slot, Date.now() + c.blockMs);
       // Modelo fora do ar ou sobrecarregado: as outras chaves teriam o mesmo problema → próximo modelo.
-      if (c.kind === 'model' || c.kind === 'overloaded') break;
+      if (c.kind === 'model' || c.kind === 'overloaded' || c.kind === 'timeout') break;
     }
   }
   const err = lastErr || new Error('Todas as chaves do Gemini estão no limite agora');
