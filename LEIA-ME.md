@@ -15,6 +15,15 @@
 - `SITE_URL`: endereço do site, se quiser fixar (ex.: https://receita.link).
 - `DISABLE_TEXT_PARSER=1`: desliga a leitura por regras (sem IA) e manda tudo para o Gemini.
 
+## Segurança da chave do Gemini
+- As chaves ficam só nas variáveis da Vercel (`GEMINI_API_KEYS` / `GEMINI_API_KEY`). Nunca vão para a tela nem para o GitHub.
+- A API só aceita pedidos vindos do próprio site. Outros sites recebem "acesso não permitido".
+- Limite por pessoa: `LIMITE_POR_IP_HORA` (padrão 20) e `LIMITE_POR_IP_DIA` (padrão 60).
+- Teto do site por dia: `LIMITE_DIARIO_TOTAL` (padrão 1500 receitas novas). Receitas já prontas não contam.
+- Com o banco Upstash ligado, os limites valem para todos os servidores juntos. Sem ele, cada servidor conta separado.
+- `ALLOWED_ORIGINS`: outros endereços que podem usar a API (separados por vírgula), se precisar.
+- No Google Cloud, em cada chave: restringir para "Generative Language API", e pôr alerta de orçamento se a conta tiver cobrança ativa.
+
 ## Como cada rede é lida
 1. Receita escrita na legenda/descrição: lida por regras, **sem Gemini** (grátis).
 2. Legenda que a regra não entendeu: Gemini lê só o texto (barato).
@@ -30,4 +39,4 @@
 - Responda rápido a pedidos de remoção de criadores (e-mail em `CONTACT_EMAIL`).
 
 ## Testes
-`npm test` (33 testes, sem internet e sem gastar Gemini).
+`npm test` (38 testes, sem internet e sem gastar Gemini).

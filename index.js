@@ -1,7 +1,5 @@
 require('dotenv').config();
 const express = require('express');
-const cors = require('cors');
-const multer = require('multer');
 const { GoogleGenAI, Type, MediaResolution, ThinkingLevel } = require('@google/genai');
 const fs = require('fs');
 const path = require('path');
@@ -30,9 +28,65 @@ function getRandomUserAgent() {
 }
 
 const app = express();
-app.use(cors());
-app.use(express.json());
-const upload = multer({ dest: '/tmp/' });
+app.use(express.json({ limit: '20kb' }));
+
+// ========================================================================
+// Proteção contra uso indevido
+// ========================================================================
+// 1) Só o próprio site pode chamar a API pelo navegador (outros sites são recusados).
+// 2) Limite de pedidos por pessoa (IP) e um teto por dia para o site inteiro, para
+//    ninguém gastar a cota do Gemini com robôs. Ajustável pelas variáveis abaixo.
+
+function allowedOrigin(req, origin) {
+  if (!origin) return true; // mesmo site (alguns navegadores não mandam) ou acesso direto
+  let host;
+  try { host = new URL(origin).host.toLowerCase(); } catch (e) { return false; }
+  const own = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  if (host === own) return true;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return true;
+  const extra = [process.env.SITE_URL, ...(process.env.ALLOWED_ORIGINS || '').split(',')]
+    .map(x => { try { return new URL(String(x).trim()).host.toLowerCase(); } catch (e) { return ''; } }).filter(Boolean);
+  return extra.includes(host);
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (!allowedOrigin(req, origin)) return res.status(403).json({ error: 'Acesso não permitido.', errorCode: 'FORBIDDEN' });
+  if (origin) {
+    res.set('Access-Control-Allow-Origin', origin).set('Vary', 'Origin')
+      .set('Access-Control-Allow-Methods', 'GET,POST,OPTIONS').set('Access-Control-Allow-Headers', 'Content-Type');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+function clientIp(req) {
+  return String(req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || 'desconhecido').trim();
+}
+const LIMITE_HORA = Number(process.env.LIMITE_POR_IP_HORA) || 20;
+const LIMITE_DIA = Number(process.env.LIMITE_POR_IP_DIA) || 60;
+const LIMITE_TOTAL_DIA = Number(process.env.LIMITE_DIARIO_TOTAL) || 1500;
+
+// Devolve null se pode seguir, ou a resposta de erro.
+async function checkLimits(req) {
+  const ip = clientIp(req);
+  const hoje = new Date().toISOString().slice(0, 10);
+  const hora = new Date().toISOString().slice(0, 13);
+  const [porHora, porDia, total] = await Promise.all([
+    store.hit(`lim:h:${hora}:${ip}`, 3600),
+    store.hit(`lim:d:${hoje}:${ip}`, 86400),
+    store.hit(`lim:t:${hoje}`, 86400)
+  ]);
+  if (porHora > LIMITE_HORA || porDia > LIMITE_DIA) {
+    console.warn(`[Limite] 🚫 IP ${ip}: ${porHora}/h, ${porDia}/dia`);
+    return { status: 429, error: 'Você fez muitos pedidos seguidos. Espere um pouco e tente de novo.', errorCode: 'RATE_LIMIT' };
+  }
+  if (total > LIMITE_TOTAL_DIA) {
+    console.warn(`[Limite] 🚫 Teto diário do site atingido (${total})`);
+    return { status: 429, error: 'O site atingiu o limite de receitas de hoje. Tente de novo amanhã.', errorCode: 'DAILY_LIMIT' };
+  }
+  return null;
+}
 
 // ========================================================================
 // Chaves do Gemini com rodízio
@@ -883,63 +937,8 @@ async function extractRecipeFromCaption(description, author, label = 'um vídeo 
 // API Routes
 // ========================================================================
 
-app.post('/api/recipe/audio', upload.single('audio'), async (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: 'Nenhum arquivo de áudio enviado.' });
-  }
-
-  const filePath = req.file.path;
-  const mimeType = req.file.mimetype || 'audio/mp3';
-
-  try {
-    const startTime = Date.now();
-    console.log(`\n========================================`);
-    console.log(`[Audio Upload] Processando: ${filePath} (${mimeType})`);
-    console.log(`========================================`);
-
-    const fileBytes = fs.readFileSync(filePath);
-    const base64Data = fileBytes.toString('base64');
-
-    console.log('[Gemini] Gerando conteúdo...');
-
-    const response = await callGeminiWithRetry(() => ai.models.generateContent({
-      model: MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inlineData: { data: base64Data, mimeType: mimeType } },
-            { text: "Extraia a receita deste conteúdo. Ingredientes e modo de preparo devem vir SOMENTE do que é dito ou mostrado. Para calorias (kcal), estime os valores nutricionais de cada ingrediente." }
-          ]
-        }
-      ],
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
-        thinkingConfig: { thinkingBudget: 0 },
-        temperature: 0,
-        maxOutputTokens: 4000
-      }
-    }));
-
-    fs.unlinkSync(filePath);
-
-    let textResponse = response.text;
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`[Gemini] ✅ Resposta recebida em ${elapsed}s`);
-
-    const recipeData = JSON.parse(textResponse);
-    res.json(recipeData);
-
-  } catch (error) {
-    console.error('Error processing audio:', error);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-    res.status(500).json({ error: 'Falha ao processar o áudio e gerar a receita.', details: error.message });
-  }
-});
+// As rotas antigas /api/recipe/audio e /api/recipe/text foram tiradas: a tela não usa e
+// qualquer pessoa podia usá-las para gastar a cota do Gemini com textos e áudios quaisquer.
 
 // O autor vem do próprio link (tiktok.com/@autor/video/...). É mais confiável que o
 // dos provedores alternativos, que às vezes pegavam lixo da página (ex: "@media" do CSS).
@@ -973,7 +972,7 @@ async function fetchTikTokPageDuration(url) {
  * Se a receita já estiver no cache, devolve a receita direto.
  */
 app.post('/api/recipe/info', async (req, res) => {
-  let url = cleanTikTokUrl(req.body?.url);
+  let url = cleanTikTokUrl(typeof req.body?.url === 'string' ? req.body.url.slice(0, 2000) : '');
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
   // Só o TikTok informa a duração de antemão; as outras redes seguem direto.
   if (!/tiktok\.com/i.test(url)) return res.json({ duration: null, longVideo: false });
@@ -1060,8 +1059,7 @@ async function fetchTikTokMedia(url, startTime, source, res) {
       const errorCode = downloadError.isRateLimit ? 'DOWNLOAD_BLOCKED' : 'DOWNLOAD_FAILED';
       res.status(400).json({
         error: errorMsg,
-        errorCode,
-        debug_error: downloadError.message
+        errorCode
       });
       return { done: true };
     }
@@ -1198,7 +1196,8 @@ async function finishRecipe(res, url, source, recipe) {
 const inflightUrls = new Map(); // links sendo processados agora
 
 app.post('/api/recipe/url', async (req, res) => {
-  let { url } = req.body;
+  let { url } = req.body || {};
+  if (typeof url !== 'string' || url.length > 2000) url = '';
   if (!url) return res.status(400).json({ error: "URL é obrigatória.", errorCode: 'INVALID_INPUT' });
 
   // ── Sanitização de URL ──
@@ -1243,6 +1242,11 @@ app.post('/api/recipe/url', async (req, res) => {
     const pronto = getCachedRecipe(url);
     if (pronto) return res.json(pronto);
   }
+
+  // Receita nova: conta no limite (pedidos repetidos e receitas já prontas não contam).
+  const bloqueio = await checkLimits(req);
+  if (bloqueio) return res.status(bloqueio.status).json({ error: bloqueio.error, errorCode: bloqueio.errorCode });
+
   inflightUrls.set(url, Date.now());
 
   try {
@@ -1483,55 +1487,12 @@ ${JSON.stringify(recipeData.modo_preparo)}` }] }],
 
     res.status(500).json({
       error: userError,
-      errorCode,
-      details: error.message
+      errorCode
     });
   } finally {
     inflightUrls.delete(url);
   }
 });
-
-app.post('/api/recipe/text', async (req, res) => {
-  const { text } = req.body;
-  if (!text) return res.status(400).json({ error: "Texto é obrigatório." });
-
-  try {
-    const startTime = Date.now();
-    console.log(`\n[Text] Processando texto (${text.length} chars)...`);
-
-    const response = await callGeminiWithRetry(() => ai.models.generateContent({
-      model: MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: `Extraia a receita do texto abaixo. Ingredientes e modo de preparo devem vir SOMENTE do texto. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.\n\n${text}` }
-          ]
-        }
-      ],
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: "application/json",
-        responseSchema: RECIPE_SCHEMA,
-        thinkingConfig: { thinkingBudget: 0 },
-        temperature: 0,
-        maxOutputTokens: 4000
-      }
-    }));
-
-    let textResponse = response.text;
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`[Gemini] ✅ Resposta em ${elapsed}s`);
-
-    const recipeData = JSON.parse(textResponse);
-    res.json(recipeData);
-
-  } catch (error) {
-    console.error('Error processing text:', error);
-    res.status(500).json({ error: 'Falha ao processar o texto e gerar a receita.', details: error.message });
-  }
-});
-
 
 // ========================================================================
 // Páginas do site (HTML pronto para o Google e o AdSense) e arquivos do site
