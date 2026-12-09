@@ -383,6 +383,14 @@ function normalizeRecipe(recipe) {
   return recipe;
 }
 
+// Legenda que traz a lista de ingredientes mas quase nenhum passo (ex.: só "asse a 180°")
+// não é receita completa: o vídeo precisa ser assistido para pegar o modo de preparo.
+function stepsLookComplete(recipe) {
+  const ing = (recipe?.ingredientes || []).reduce((n, sec) => n + (((sec && sec.itens) || []).length), 0);
+  const steps = (recipe?.modo_preparo || []).reduce((n, sec) => n + (((sec && sec.passos) || []).length), 0);
+  return steps >= Math.min(3, Math.max(1, Math.ceil(ing / 4)));
+}
+
 function hasSteps(recipe) {
   return Array.isArray(recipe?.modo_preparo) && recipe.modo_preparo.some(sec => sec && Array.isArray(sec.passos) && sec.passos.length > 0);
 }
@@ -889,7 +897,7 @@ async function extractRecipeFromCaption(description, author, label = 'um vídeo 
       const parsed = parseRecipeText(String(description).slice(0, 20000), {});
       if (parsed) {
         const q = ingredientsWithoutQuantity(parsed);
-        if (q.total >= 2 && q.missing / q.total <= 0.5) {
+        if (q.total >= 2 && q.missing / q.total <= 0.5 && stepsLookComplete(parsed)) {
           console.log(`[Smart Route] 🆓 Receita lida da legenda por regras (sem IA): ${q.total} ingredientes`);
           normalizeRecipe(parsed);
           if (author) parsed.creditos_autor = author.startsWith('@') ? author : `@${author}`;
@@ -937,7 +945,7 @@ async function extractRecipeFromCaption(description, author, label = 'um vídeo 
     const semQtd = itens.filter(it => !QTY_RE.test(it.descricao || '') || /quantidade não/i.test(it.descricao || '')).length;
     const legendaCompleta = itens.length >= 2 && semQtd / itens.length <= 0.5;
 
-    if (!textResult.erro && textResult.titulo && hasIngredients && hasSteps && legendaCompleta) {
+    if (!textResult.erro && textResult.titulo && hasIngredients && hasSteps && legendaCompleta && stepsLookComplete(textResult)) {
       normalizeRecipe(textResult);
       if (author) {
         textResult.creditos_autor = author.startsWith('@') ? author : `@${author}`;
@@ -995,7 +1003,13 @@ app.post('/api/recipe/info', async (req, res) => {
   let url = cleanTikTokUrl(typeof req.body?.url === 'string' ? req.body.url.slice(0, 2000) : '');
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
   // Só o TikTok informa a duração de antemão; as outras redes seguem direto.
-  if (!/tiktok\.com/i.test(url)) return res.json({ duration: null, longVideo: false });
+  if (!/tiktok\.com/i.test(url)) {
+    const yt = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+    if (!yt) return res.json({ duration: null, longVideo: false });
+    const info = await Promise.race([youtubeInfoCached(yt[1]), new Promise(r => setTimeout(() => r(null), 9000))]);
+    const duration = (info && info.durationSeconds) || null;
+    return res.json({ platform: 'youtube', duration, longVideo: !!duration && duration >= LONG_VIDEO_SECONDS });
+  }
   try {
     url = await resolveShortUrl(url);
     const cached = getCachedRecipe(url);
@@ -1111,6 +1125,16 @@ async function fetchTikTokMedia(url, startTime, source, res) {
 // YouTube / Instagram / Facebook
 // ========================================================================
 
+const ytInfoMemo = new Map(); // id → { promise, until }
+function youtubeInfoCached(id) {
+  const hit = ytInfoMemo.get(id);
+  if (hit && hit.until > Date.now()) return hit.promise;
+  const promise = getYouTubeInfo(id).catch(() => null);
+  ytInfoMemo.set(id, { promise, until: Date.now() + 10 * 60 * 1000 });
+  if (ytInfoMemo.size > 500) ytInfoMemo.delete(ytInfoMemo.keys().next().value);
+  return promise;
+}
+
 function coded(message, errorCode) {
   const e = new Error(message);
   e.userMessage = message;
@@ -1118,6 +1142,9 @@ function coded(message, errorCode) {
   return e;
 }
 
+// Quadros por segundo que a IA olha nos vídeos do YouTube. A fala (onde estão as quantidades)
+// é ouvida inteira; olhar menos quadros deixa a leitura mais rápida.
+const YOUTUBE_FPS = Number(process.env.YOUTUBE_FPS) || 0.5;
 const MAX_YOUTUBE_SECONDS = 45 * 60; // acima disso o vídeo é caro e lento demais para a IA
 
 /**
@@ -1142,7 +1169,7 @@ async function fetchOtherMedia(url, startTime, source, res) {
     if (!source.id) throw coded('Link do YouTube inválido. Cole o endereço de um vídeo (youtube.com/watch, youtu.be ou Shorts).', 'INVALID_URL');
     // Sem dados da página (o YouTube às vezes bloqueia servidores): o Gemini abre o vídeo
     // sozinho pelo link, então seguimos mesmo assim.
-    const ytRaw = await getYouTubeInfo(source.id);
+    const ytRaw = await youtubeInfoCached(source.id);
     res.locals.mark(ytRaw ? `yt_info_${String(ytRaw.source || '').split(':')[0]}_desc${(ytRaw.description || '').length}_dur${ytRaw.durationSeconds || 0}` : 'yt_info_falhou');
     const yt = ytRaw || { title: '', author: '', description: '', durationSeconds: 0, captionTracks: [] };
     const author = yt.author || '';
@@ -1351,7 +1378,7 @@ app.post('/api/recipe/url', async (req, res) => {
     if (isRemote) {
       console.log(`[Gemini] Vídeo do YouTube — a IA assiste pelo link`);
       contentParts = [
-        { fileData: { fileUri: mediaData.remoteUri, mimeType: 'video/mp4' } },
+        { fileData: { fileUri: mediaData.remoteUri, mimeType: 'video/mp4' }, videoMetadata: { fps: YOUTUBE_FPS } },
         { text: promptText }
       ];
     } else if (mediaSizeMB > USE_FILE_API_THRESHOLD_MB) {

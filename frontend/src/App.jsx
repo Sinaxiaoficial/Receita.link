@@ -65,6 +65,10 @@ function AdSlot({ cfg, slot }) {
 function estimateSeconds(info) {
   if (!info) return 30;
   if (info.captionHasRecipe) return 10;
+  // YouTube: a IA assiste ao vídeo inteiro pelo link. Medido: 7 min → ~2 a 3 min.
+  if (info.platform === 'youtube') {
+    return info.duration ? Math.round(Math.min(600, 25 + info.duration * 0.3)) : 120;
+  }
   if (!info.duration) return 30;
   // Medido: vídeo de 12 min levou ~2,5 min. Vídeos longos recebem uma folga maior.
   const perSecond = info.duration >= LONG_VIDEO_SECONDS ? 0.2 : 0.15;
@@ -198,7 +202,7 @@ function App() {
   const knownLong = !!videoInfo && (videoInfo.longVideo || (videoInfo.duration || 0) >= LONG_VIDEO_SECONDS);
   // Sem a duração (o serviço que informa falhou) e já passou de 40s: provavelmente é um
   // vídeo grande. Mostra o aviso e uma estimativa maior, em vez de "quase pronto" parado.
-  const guessedLong = !videoInfo?.duration && elapsed > 40;
+  const guessedLong = !videoInfo?.duration && videoInfo?.platform !== 'youtube' && elapsed > 40;
   const isLongVideo = knownLong || guessedLong;
   const estimate = guessedLong ? Math.max(150, estimateSeconds(videoInfo)) : estimateSeconds(videoInfo);
   const remaining = estimate - elapsed;
@@ -411,7 +415,13 @@ function App() {
                   </p>
                 </div>
 
-                {!isLongVideo && !videoInfo?.duration && (
+                {videoInfo?.platform === 'youtube' && !isLongVideo && (
+                  <div className="max-w-md mx-auto px-5 py-4 rounded-2xl bg-blue-50 border border-blue-200 text-blue-900 text-sm font-medium">
+                    No YouTube a IA assiste ao vídeo inteiro: vídeos de 5 a 10 minutos levam de 1 a 4 minutos. Deixe esta página aberta. ⏳
+                  </div>
+                )}
+
+                {!isLongVideo && !videoInfo?.duration && videoInfo?.platform !== 'youtube' && (
                   <p className="text-sm text-slate-500 max-w-sm mx-auto">Vídeos curtos levam ~15s. Vídeos maiores podem levar alguns minutos. ⚡</p>
                 )}
               </div>

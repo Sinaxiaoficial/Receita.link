@@ -192,3 +192,41 @@ test('YouTube bloqueado: mesmo assim a IA abre o vídeo pelo link', async () => 
   assert.equal(r.status, 200);
   assert.ok(geminiCalls[0].contents[0].parts.some(p => p.fileData && /zzzzzzzzzzz/.test(p.fileData.fileUri)));
 });
+
+test('legenda com muitos ingredientes e quase nenhum passo: a IA assiste ao vídeo', async () => {
+  geminiCalls.length = 0;
+  const cap = `Panetone
+
+Ingredientes:
+- 100 g de farinha
+- 100 ml de água
+- 10 g de fermento
+- 300 g de farinha
+- 7 gemas
+- 90 g de açúcar
+- 20 g de leite em pó
+- 100 g de manteiga
+
+Modo de preparo:
+1. Asse a 170 graus até o palito sair limpo.`;
+  const original = geminiAnswer;
+  geminiAnswer = req => {
+    const p = req.contents[0].parts;
+    if (p.some(x => x.inlineData)) return original(req);
+    return JSON.stringify({ titulo: 'Panetone', ingredientes: [{ secao: 'Massa', itens: ['100 g de farinha', '100 ml de água', '10 g de fermento', '300 g de farinha', '7 gemas', '90 g de açúcar', '20 g de leite em pó', '100 g de manteiga'].map(descricao => ({ descricao })) }], modo_preparo: [{ secao: 'Preparo', passos: ['Asse a 170 graus até o palito sair limpo.'] }] });
+  };
+  fbInfo = { caption: cap, author: 'Pagina', title: '', videoUrl: 'https://cdn.example/p.mp4' };
+  dl = { buffer: Buffer.alloc(2000), mimeType: 'video/mp4' };
+  const r = await post('https://www.facebook.com/reel/5555555555555');
+  assert.equal(r.status, 200);
+  geminiAnswer = original;
+  assert.ok(geminiCalls.some(c => c.contents[0].parts.some(p => p.inlineData)), 'deveria assistir ao vídeo');
+});
+
+test('YouTube pela IA usa menos quadros por segundo', async () => {
+  geminiCalls.length = 0;
+  ytInfo = { title: 'X', author: 'Y', description: 'oi', durationSeconds: 300, captionTracks: [] };
+  await post('https://www.youtube.com/watch?v=fpsfpsfps12');
+  const part = geminiCalls[0].contents[0].parts.find(p => p.fileData);
+  assert.equal(part.videoMetadata.fps, 0.5);
+});
