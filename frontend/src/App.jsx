@@ -7,6 +7,60 @@ import './index.css';
 // Vídeo a partir de 10 minutos é "longo": avisa que pode demorar mais.
 const LONG_VIDEO_SECONDS = 600;
 
+const PLATFORMS = [
+  { id: 'tiktok', nome: 'TikTok', re: /tiktok\.com/i },
+  { id: 'youtube', nome: 'YouTube', re: /youtube\.com|youtu\.be|youtube-nocookie\.com/i },
+  { id: 'instagram', nome: 'Instagram', re: /instagram\.com/i },
+  { id: 'facebook', nome: 'Facebook', re: /facebook\.com|fb\.watch|fb\.com/i },
+];
+const detectPlatform = (text) => PLATFORMS.find(p => p.re.test(text || ''));
+
+// Nome da rede e link do criador para o crédito
+function creditInfo(recipe) {
+  const f = recipe?.fonte || {};
+  const plat = PLATFORMS.find(p => p.id === f.plataforma) || PLATFORMS[0];
+  const autor = recipe?.creditos_autor || f.autor || '';
+  let href = f.url || '';
+  if (!href && plat.id === 'tiktok' && autor) href = `https://www.tiktok.com/${autor.startsWith('@') ? autor : '@' + autor}`;
+  return { nome: plat.nome, autor, href };
+}
+
+// Carrega o script do AdSense (só se o dono configurou ADSENSE_CLIENT no servidor)
+function useAdsense(apiUrl) {
+  const [cfg, setCfg] = useState(null);
+  useEffect(() => {
+    let off = false;
+    fetch(`${apiUrl}/api/config`).then(r => r.json()).then(c => {
+      if (off || !c || !c.adsenseClient) return;
+      setCfg(c);
+      if (!document.querySelector('script[data-adsense]')) {
+        const sc = document.createElement('script');
+        sc.async = true; sc.crossOrigin = 'anonymous'; sc.dataset.adsense = '1';
+        sc.src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(c.adsenseClient)}`;
+        document.head.appendChild(sc);
+      }
+    }).catch(() => {});
+    return () => { off = true; };
+  }, [apiUrl]);
+  return cfg;
+}
+
+function AdSlot({ cfg, slot }) {
+  const ref = React.useRef(null);
+  const id = cfg && cfg.slots && cfg.slots[slot];
+  useEffect(() => {
+    if (!id || !ref.current || ref.current.dataset.done) return;
+    ref.current.dataset.done = '1';
+    try { (window.adsbygoogle = window.adsbygoogle || []).push({}); } catch (e) { /* sem anúncio */ }
+  }, [id]);
+  if (!id) return null;
+  return (
+    <div className="w-full my-6 text-center">
+      <ins ref={ref} className="adsbygoogle" style={{ display: 'block' }} data-ad-client={cfg.adsenseClient} data-ad-slot={id} data-ad-format="auto" data-full-width-responsive="true" />
+    </div>
+  );
+}
+
 // Tempo estimado (em segundos) para gerar a receita, pela duração do vídeo.
 function estimateSeconds(info) {
   if (!info) return 30;
@@ -27,6 +81,7 @@ function formatSeconds(total) {
 
 function App() {
   const [url, setUrl] = useState('');
+  const adsCfg = useAdsense(import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:3001'));
   const [loading, setLoading] = useState(false);
   const [recipe, setRecipe] = useState(() => {
     const saved = localStorage.getItem('receita_data');
@@ -71,13 +126,13 @@ function App() {
     const trimmedUrl = url.trim();
 
     if (!trimmedUrl) {
-      setError('Por favor, cole um link do TikTok.');
+      setError('Por favor, cole o link de um vídeo do TikTok, YouTube, Instagram ou Facebook.');
       return;
     }
 
     // Validação customizada em PT-BR — evita a mensagem nativa do browser em inglês
-    if (!/tiktok\.com/i.test(trimmedUrl)) {
-      setError('Por favor, insira um link válido do TikTok (ex: https://www.tiktok.com/@user/video/...).');
+    if (!detectPlatform(trimmedUrl)) {
+      setError('Esse link não é de uma rede aceita. Use um vídeo público do TikTok, YouTube, Instagram ou Facebook.');
       return;
     }
 
@@ -149,7 +204,7 @@ function App() {
   const remaining = estimate - elapsed;
   const progress = Math.min(95, (elapsed / estimate) * 100);
   const stageText = progress < 25
-    ? 'Baixando o vídeo do TikTok...'
+    ? `Buscando o vídeo${detectPlatform(url) ? ' do ' + detectPlatform(url).nome : ''}...`
     : progress < 75
       ? 'O Chef de IA está assistindo o vídeo e anotando tudo...'
       : 'Escrevendo a receita...';
@@ -178,7 +233,7 @@ function App() {
     });
 
     if (recipe.creditos_autor) {
-      textToCopy += `\n\n---\nReceita retirada do TikTok. Siga o criador original: ${recipe.creditos_autor}\n`;
+      textToCopy += `\n\n---\nReceita retirada do ${creditInfo(recipe).nome}. Siga o criador original: ${recipe.creditos_autor}\n`;
     }
 
     navigator.clipboard.writeText(textToCopy);
@@ -210,7 +265,7 @@ function App() {
     });
 
     if (recipe.creditos_autor) {
-      textToCopy += `\n\n---\nReceita retirada do TikTok. Siga o criador original: ${recipe.creditos_autor}\n`;
+      textToCopy += `\n\n---\nReceita retirada do ${creditInfo(recipe).nome}. Siga o criador original: ${recipe.creditos_autor}\n`;
     }
 
     const element = document.createElement("a");
@@ -268,10 +323,10 @@ function App() {
           <div className="w-full max-w-2xl mt-12 md:mt-20 animate-in fade-in slide-in-from-bottom-8 duration-700">
             <div className="text-center mb-10">
               <h1 className="text-4xl md:text-5xl font-extrabold mb-4 tracking-tight text-slate-900">
-                Resgate Receitas do <span className="text-blue-600">TikTok</span>
+                Transforme vídeos de receita em <span className="text-blue-600">receita escrita</span>
               </h1>
               <p className="text-slate-600 text-lg md:text-xl">
-                Cole o link de qualquer vídeo do TikTok e nossa inteligência artificial extrai os ingredientes e o modo de preparo para você em segundos.
+                Cole o link de um vídeo público do TikTok, YouTube, Instagram ou Facebook e receba os ingredientes e o modo de preparo, prontos para cozinhar.
               </p>
             </div>
 
@@ -280,7 +335,7 @@ function App() {
                  <Link2 className="w-6 h-6 text-slate-400 shrink-0" />
                  <input 
                    type="text" 
-                   placeholder="Cole o link do TikTok aqui..."
+                   placeholder="Cole o link do vídeo aqui..."
                    value={url}
                    onChange={(e) => setUrl(e.target.value)}
                    className="w-full bg-transparent text-slate-900 placeholder-slate-400 outline-none px-4 py-3 text-lg"
@@ -298,6 +353,19 @@ function App() {
                  <p className="mt-4 text-rose-500 text-center animate-in fade-in font-medium">{error}</p>
                )}
             </form>
+
+            <AdSlot cfg={adsCfg} slot="topo" />
+
+            <section className="mt-16 text-slate-600 space-y-4 max-w-xl mx-auto">
+              <h2 className="text-2xl font-bold text-slate-900">Como funciona</h2>
+              <ol className="list-decimal pl-6 space-y-2">
+                <li>Copie o link de um vídeo público de receita (TikTok, YouTube, Instagram ou Facebook).</li>
+                <li>Cole no campo acima e toque em Extrair.</li>
+                <li>Receba a lista de ingredientes e o modo de preparo, com o crédito do criador e uma página só da receita.</li>
+              </ol>
+              <p>Quando o criador já escreveu a receita na legenda, ela é lida na hora. Quando não escreveu, uma inteligência artificial assiste ao vídeo e anota o que foi dito e mostrado, sem inventar ingredientes. Confira sempre quantidades e tempos antes de cozinhar.</p>
+              <p>Quer dicas de cozinha? Veja nossos <a href="/guias" className="text-blue-600 font-semibold hover:underline">guias</a> e as <a href="/receitas" className="text-blue-600 font-semibold hover:underline">receitas já escritas</a>.</p>
+            </section>
 
              {loading && (
               <div className="mt-16 text-center flex flex-col items-center gap-4 animate-in fade-in">
@@ -457,23 +525,48 @@ function App() {
 
               </div>
               
-              {recipe.creditos_autor && (
-                <div className="mt-8 pt-8 flex flex-col items-center justify-center gap-2">
-                  <div className="px-5 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-center shadow-sm">
-                    <p className="text-slate-600 font-medium text-sm md:text-base">
-                      Receita retirada do TikTok. Siga o criador original:{' '}
-                      <a href={`https://www.tiktok.com/${recipe.creditos_autor}`} target="_blank" rel="noopener noreferrer" className="text-blue-600 font-bold hover:underline">
-                        {recipe.creditos_autor}
+              {(recipe.creditos_autor || recipe.fonte) && (() => {
+                const c = creditInfo(recipe);
+                return (
+                  <div className="mt-8 pt-8 flex flex-col items-center justify-center gap-3">
+                    <div className="px-5 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-center shadow-sm">
+                      <p className="text-slate-600 font-medium text-sm md:text-base">
+                        Receita retirada do {c.nome}.{c.autor ? ' Siga o criador original: ' : ' '}
+                        {c.href ? (
+                          <a href={c.href} target="_blank" rel="noopener noreferrer nofollow" className="text-blue-600 font-bold hover:underline">
+                            {c.autor || 'Ver o vídeo original'}
+                          </a>
+                        ) : <strong>{c.autor}</strong>}
+                      </p>
+                    </div>
+                    {recipe.url_pagina && (
+                      <a href={recipe.url_pagina} className="text-blue-600 font-bold hover:underline text-sm md:text-base">
+                        Abrir a página desta receita (para guardar ou compartilhar)
                       </a>
-                    </p>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
+              <AdSlot cfg={adsCfg} slot="fim" />
 
             </div>
           </div>
         )}
       </main>
+
+      <footer className="border-t border-slate-200 bg-white py-8 px-4 text-sm text-slate-500">
+        <div className="max-w-3xl mx-auto flex flex-col gap-3 items-center text-center">
+          <nav className="flex flex-wrap justify-center gap-x-5 gap-y-2 font-semibold">
+            <a href="/receitas" className="hover:text-blue-600">Receitas</a>
+            <a href="/guias" className="hover:text-blue-600">Guias</a>
+            <a href="/sobre" className="hover:text-blue-600">Sobre</a>
+            <a href="/contato" className="hover:text-blue-600">Contato</a>
+            <a href="/privacidade" className="hover:text-blue-600">Política de Privacidade</a>
+            <a href="/termos" className="hover:text-blue-600">Termos de Uso</a>
+          </nav>
+          <p>© {new Date().getFullYear()} Receita.link — um produto da Sinaxia LTDA. As receitas pertencem aos criadores dos vídeos.</p>
+        </div>
+      </footer>
     </div>
   );
 }

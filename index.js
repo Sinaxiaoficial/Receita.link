@@ -6,6 +6,12 @@ const { GoogleGenAI, Type, MediaResolution, ThinkingLevel } = require('@google/g
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
+const { detectSource, canonicalKey, PLATFORM_NAMES } = require('./lib/sources');
+const { parseRecipeText } = require('./lib/textRecipe');
+const { getYouTubeInfo, fetchYouTubeTranscript } = require('./lib/youtube');
+const { getInstagramInfo, getFacebookInfo, downloadVideo } = require('./lib/social');
+const store = require('./lib/store');
+const pages = require('./lib/pages');
 
 // ========================================================================
 // User-Agent Rotation — evita fingerprinting por provedores
@@ -349,7 +355,12 @@ const CACHE_MAX_SIZE = 500;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 
 function getCacheKey(url) {
-  return url.replace(/[?#].*/, '').replace(/\/$/, '').trim().toLowerCase();
+  const clean = url.replace(/#.*/, '');
+  // Links de YouTube/Facebook identificam o vídeo na parte depois do "?" (v=..., fbid=...): essa parte fica.
+  const keep = [];
+  for (const m of (clean.split('?')[1] || '').matchAll(/(?:^|&)(v|fbid|story_fbid|id)=([^&]+)/g)) keep.push(`${m[1]}=${m[2]}`);
+  const base = clean.replace(/\?.*/, '').replace(/\/$/, '').trim();
+  return (keep.length ? `${base}?${keep.join('&')}` : base).toLowerCase();
 }
 
 function getCachedRecipe(url) {
@@ -799,8 +810,25 @@ function captionLooksLikeRecipe(description) {
  * Retorna a receita se ela tiver ingredientes E modo de preparo; senão retorna null
  * (ex: a legenda só tem a lista de ingredientes) e o vídeo é usado para completar.
  */
-async function extractRecipeFromCaption(description, author) {
-  console.log(`[Smart Route] ⚡ Legenda contém receita — processando como TEXTO`);
+async function extractRecipeFromCaption(description, author, label = 'um vídeo do TikTok') {
+  // 1º: leitura por regras, SEM IA (grátis). Só vale se a legenda já traz ingredientes e passos claros.
+  if (process.env.DISABLE_TEXT_PARSER !== '1') {
+    try {
+      const parsed = parseRecipeText(description, {});
+      if (parsed) {
+        const q = ingredientsWithoutQuantity(parsed);
+        if (q.total >= 2 && q.missing / q.total <= 0.5) {
+          console.log(`[Smart Route] 🆓 Receita lida da legenda por regras (sem IA): ${q.total} ingredientes`);
+          normalizeRecipe(parsed);
+          if (author) parsed.creditos_autor = author.startsWith('@') ? author : `@${author}`;
+          return parsed;
+        }
+      }
+    } catch (parseErr) {
+      console.warn(`[Smart Route] ⚠️  Leitura por regras falhou: ${parseErr.message}`);
+    }
+  }
+  console.log(`[Smart Route] ⚡ Legenda contém receita — processando como TEXTO (IA)`);
   const geminiStart = Date.now();
 
   try {
@@ -809,7 +837,7 @@ async function extractRecipeFromCaption(description, author) {
       contents: [{
         role: 'user',
         parts: [{
-          text: `Extraia a receita do texto abaixo (legenda de um vídeo do TikTok). Ingredientes e modo de preparo devem vir SOMENTE do texto. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.\n\n${description}`
+          text: `Extraia a receita do texto abaixo (texto de ${label}). Ingredientes e modo de preparo devem vir SOMENTE do texto. Para calorias (kcal), estime os valores nutricionais de cada ingrediente.\n\n${description}`
         }]
       }],
       config: {
@@ -946,7 +974,9 @@ async function fetchTikTokPageDuration(url) {
  */
 app.post('/api/recipe/info', async (req, res) => {
   let url = cleanTikTokUrl(req.body?.url);
-  if (!/tiktok\.com/i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
+  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Link inválido.', errorCode: 'INVALID_URL' });
+  // Só o TikTok informa a duração de antemão; as outras redes seguem direto.
+  if (!/tiktok\.com/i.test(url)) return res.json({ duration: null, longVideo: false });
   try {
     url = await resolveShortUrl(url);
     const cached = getCachedRecipe(url);
@@ -971,58 +1001,7 @@ app.post('/api/recipe/info', async (req, res) => {
   }
 });
 
-const inflightUrls = new Map(); // links sendo processados agora
-
-app.post('/api/recipe/url', async (req, res) => {
-  let { url } = req.body;
-  if (!url) return res.status(400).json({ error: "URL é obrigatória.", errorCode: 'INVALID_INPUT' });
-
-  // ── Sanitização de URL ──
-  // Extrai apenas o link caso o usuário tenha colado um texto junto (ex: "Olha essa receita: https...")
-  const urlMatch = url.match(/(https?:\/\/[^\s]+)/);
-  if (urlMatch) {
-    url = urlMatch[0];
-  }
-  // Remove pontuações no final do link (como vírgula, ponto, etc.)
-  url = url.replace(/[,.!?;:]+$/, '').trim();
-
-  // ── Validar domínio TikTok ──
-  if (!/tiktok\.com/i.test(url)) {
-    return res.status(400).json({
-      error: 'Por favor, insira um link válido do TikTok (ex: https://www.tiktok.com/@user/video/...).',
-      errorCode: 'INVALID_URL'
-    });
-  }
-
-  // ── Resolver links encurtados (vm.tiktok.com, vt.tiktok.com) ──
-  url = await resolveShortUrl(url);
-
-  // ── Verificar cache ──
-  const cached = getCachedRecipe(url);
-  if (cached) {
-    return res.json(cached);
-  }
-
-  // Pedido repetido do mesmo link (ex.: o celular perdeu a conexao e tentou de novo):
-  // espera o pedido que ja esta rodando em vez de comecar tudo de novo.
-  if (inflightUrls.has(url)) {
-    const limite = Date.now() + 280000;
-    while (Date.now() < limite && inflightUrls.has(url)) {
-      await new Promise(r => setTimeout(r, 2000));
-      const pronto = getCachedRecipe(url);
-      if (pronto) return res.json(pronto);
-    }
-    const pronto = getCachedRecipe(url);
-    if (pronto) return res.json(pronto);
-  }
-  inflightUrls.set(url, Date.now());
-
-  try {
-    const startTime = Date.now();
-    console.log(`\n========================================`);
-    console.log(`[URL] Processando: ${url}`);
-    console.log(`========================================`);
-
+async function fetchTikTokMedia(url, startTime, source, res) {
     // 1. Dados do vídeo (link + legenda) primeiro; o download do vídeo começa
     //    logo em seguida e corre em paralelo com a leitura da legenda.
     //    O TikWM às vezes fica sem responder (vimos 10s de espera à toa na Vercel).
@@ -1064,7 +1043,8 @@ app.post('/api/recipe/url', async (req, res) => {
         setCachedRecipe(url, captionRecipe);
         const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         console.log(`\n🏁 TOTAL: ${totalElapsed}s [FAST PATH — legenda]\n`);
-        return res.json(captionRecipe);
+        await finishRecipe(res, url, source, captionRecipe);
+        return { done: true };
       }
     }
 
@@ -1078,11 +1058,12 @@ app.post('/api/recipe/url', async (req, res) => {
         ? 'O TikTok está bloqueando downloads temporariamente. Tente novamente em alguns minutos.'
         : 'Não foi possível baixar o vídeo do TikTok. Verifique se o link é válido e se o vídeo é público.';
       const errorCode = downloadError.isRateLimit ? 'DOWNLOAD_BLOCKED' : 'DOWNLOAD_FAILED';
-      return res.status(400).json({
+      res.status(400).json({
         error: errorMsg,
         errorCode,
         debug_error: downloadError.message
       });
+      return { done: true };
     }
 
     const downloadElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -1100,21 +1081,194 @@ app.post('/api/recipe/url', async (req, res) => {
         setCachedRecipe(url, captionRecipe);
         const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s) [FAST PATH — legenda]\n`);
-        return res.json(captionRecipe);
+        await finishRecipe(res, url, source, captionRecipe);
+        return { done: true };
       }
     }
+  return { mediaData, downloadElapsed };
+}
+
+
+// ========================================================================
+// YouTube / Instagram / Facebook
+// ========================================================================
+
+function coded(message, errorCode) {
+  const e = new Error(message);
+  e.userMessage = message;
+  e.errorCode = errorCode;
+  return e;
+}
+
+const MAX_YOUTUBE_SECONDS = 45 * 60; // acima disso o vídeo é caro e lento demais para a IA
+
+/**
+ * Pega o que for preciso de um vídeo do YouTube/Instagram/Facebook.
+ * Ordem (a mais barata primeiro): receita escrita na legenda lida por regras (grátis) →
+ * legenda lida pela IA (texto) → transcrição → a IA assiste ao vídeo.
+ * Devolve { done:true } (já respondeu) ou { mediaData, downloadElapsed }.
+ */
+async function fetchOtherMedia(url, startTime, source, res) {
+  const p = source.platform;
+  const nome = PLATFORM_NAMES[p] || p;
+  const label = `um vídeo do ${nome}`;
+  const tryText = async (text, author) => {
+    if (!captionLooksLikeRecipe(text)) return false;
+    const r = await extractRecipeFromCaption(text, author, label);
+    if (!r) return false;
+    await finishRecipe(res, url, source, r);
+    return true;
+  };
+
+  if (p === 'youtube') {
+    if (!source.id) throw coded('Link do YouTube inválido. Cole o endereço de um vídeo (youtube.com/watch, youtu.be ou Shorts).', 'INVALID_URL');
+    const yt = await getYouTubeInfo(source.id);
+    if (!yt) throw coded('Não foi possível ler esse vídeo do YouTube agora. Confira se ele é público e tente de novo.', 'DOWNLOAD_FAILED');
+    const author = yt.author || '';
+    if (await tryText(yt.description, author)) return { done: true };
+    if (yt.isPrivate) throw coded('Esse vídeo do YouTube é privado.', 'DOWNLOAD_FAILED');
+    const transcript = await fetchYouTubeTranscript(yt);
+    if (transcript && transcript.length > 200) {
+      const text = `${yt.title}\n\n${yt.description || ''}\n\n--- FALA DO VÍDEO (legenda) ---\n${transcript}`.slice(0, 30000);
+      if (await tryText(text, author)) return { done: true };
+    }
+    if (yt.durationSeconds && yt.durationSeconds > MAX_YOUTUBE_SECONDS) {
+      throw coded('Esse vídeo do YouTube é muito longo (mais de 45 minutos). Tente um vídeo mais curto, de uma receita só.', 'VIDEO_TOO_LONG');
+    }
+    return {
+      mediaData: {
+        remoteUri: `https://www.youtube.com/watch?v=${source.id}`,
+        type: 'video', mimeType: 'video/mp4',
+        description: String(yt.description || '').slice(0, 4000), title: yt.title, author, duration: yt.durationSeconds || 0
+      },
+      downloadElapsed: ((Date.now() - startTime) / 1000).toFixed(1)
+    };
+  }
+
+  // Instagram e Facebook: só vídeos públicos, sem login.
+  let info;
+  try {
+    info = p === 'instagram' ? await getInstagramInfo(url, source.id) : await getFacebookInfo(url);
+  } catch (e) {
+    console.warn(`[${nome}] ⚠️  ${e.message}`);
+    throw coded(`Não consegui abrir esse vídeo do ${nome}. Ele precisa ser público (sem pedir login). Tente outro link ou o mesmo vídeo no TikTok ou YouTube.`, 'SOCIAL_BLOCKED');
+  }
+  if (await tryText(info.caption, info.author)) return { done: true };
+  const semVideo = () => coded(`A legenda desse vídeo não traz o passo a passo e o ${nome} não deixa baixar o vídeo sem login. Tente o link do mesmo vídeo no TikTok ou YouTube.`, 'VIDEO_UNAVAILABLE');
+  if (!info.videoUrl) throw semVideo();
+  let dl;
+  try {
+    dl = await downloadVideo(info.videoUrl, url);
+  } catch (e) {
+    console.warn(`[${nome}] ⚠️  Download falhou: ${e.message}`);
+    throw semVideo();
+  }
+  return {
+    mediaData: {
+      buffer: dl.buffer, mimeType: dl.mimeType, type: 'video',
+      description: String(info.caption || '').slice(0, 4000), title: info.title || '', author: info.author || ''
+    },
+    downloadElapsed: ((Date.now() - startTime) / 1000).toFixed(1)
+  };
+}
+
+/**
+ * Último passo de toda receita: guarda (para ter página própria), põe no cache e responde.
+ */
+async function finishRecipe(res, url, source, recipe) {
+  const platform = source.platform;
+  let autor = String(recipe.creditos_autor || '').trim();
+  if (platform !== 'tiktok') {
+    autor = autor.replace(/^@/, '');
+    if (autor) recipe.creditos_autor = autor; else delete recipe.creditos_autor;
+  }
+  recipe.fonte = { plataforma: platform, url: platform === 'tiktok' ? cleanTikTokUrl(url) : source.url, autor };
+  const key = platform === 'tiktok' ? `tiktok:${getCacheKey(url)}` : canonicalKey(source);
+  let result = recipe;
+  try {
+    const saved = await store.saveRecipe(key, recipe);
+    result = { ...saved.recipe, url_pagina: `/receita/${saved.slug}` };
+  } catch (e) {
+    console.warn(`[Store] ⚠️  Receita não guardada: ${e.message}`);
+  }
+  setCachedRecipe(url, result);
+  res.json(result);
+}
+
+const inflightUrls = new Map(); // links sendo processados agora
+
+app.post('/api/recipe/url', async (req, res) => {
+  let { url } = req.body;
+  if (!url) return res.status(400).json({ error: "URL é obrigatória.", errorCode: 'INVALID_INPUT' });
+
+  // ── Sanitização de URL ──
+  // Extrai apenas o link caso o usuário tenha colado um texto junto (ex: "Olha essa receita: https...")
+  const urlMatch = url.match(/(https?:\/\/[^\s]+)/);
+  if (urlMatch) {
+    url = urlMatch[0];
+  }
+  // Remove pontuações no final do link (como vírgula, ponto, etc.)
+  url = url.replace(/[,.!?;:]+$/, '').trim();
+
+  // ── Descobrir a rede (TikTok, YouTube, Instagram ou Facebook) ──
+  let source;
+  try {
+    source = await detectSource(url);
+  } catch (e) {
+    source = { platform: /tiktok\.com/i.test(url) ? 'tiktok' : null, url };
+  }
+  if (!source.platform) {
+    return res.status(400).json({
+      error: 'Por favor, cole um link de vídeo do TikTok, YouTube, Instagram ou Facebook.',
+      errorCode: 'INVALID_URL'
+    });
+  }
+  url = source.platform === 'tiktok' ? await resolveShortUrl(source.url) : source.url;
+
+  // ── Verificar cache ──
+  const cached = getCachedRecipe(url);
+  if (cached) {
+    return res.json(cached);
+  }
+
+  // Pedido repetido do mesmo link (ex.: o celular perdeu a conexao e tentou de novo):
+  // espera o pedido que ja esta rodando em vez de comecar tudo de novo.
+  if (inflightUrls.has(url)) {
+    const limite = Date.now() + 280000;
+    while (Date.now() < limite && inflightUrls.has(url)) {
+      await new Promise(r => setTimeout(r, 2000));
+      const pronto = getCachedRecipe(url);
+      if (pronto) return res.json(pronto);
+    }
+    const pronto = getCachedRecipe(url);
+    if (pronto) return res.json(pronto);
+  }
+  inflightUrls.set(url, Date.now());
+
+  try {
+    const startTime = Date.now();
+    console.log(`\n========================================`);
+    console.log(`[URL] Processando: ${url}`);
+    console.log(`========================================`);
+
+    const fetched = source.platform === 'tiktok'
+      ? await fetchTikTokMedia(url, startTime, source, res)
+      : await fetchOtherMedia(url, startTime, source, res);
+    if (fetched.done) return;
+    const { mediaData, downloadElapsed } = fetched;
 
     // ── ROTA PADRÃO: Processar VÍDEO com Gemini ──
     console.log(`[Gemini] Processando ${mediaData.type} com ${MODEL}...`);
     const geminiStart = Date.now();
 
-    const mediaSizeMB = mediaData.buffer.length / (1024 * 1024);
+    const isRemote = !!mediaData.remoteUri; // vídeo do YouTube: o Gemini busca sozinho pelo link
+    const mediaSizeMB = isRemote ? 0 : mediaData.buffer.length / (1024 * 1024);
     // Envio direto (inline) é bem mais rápido que a File API, mas o pedido ao Gemini
     // tem limite de 20MB e o base64 aumenta o arquivo em ~33% → até 14MB cabe.
     const USE_FILE_API_THRESHOLD_MB = 14;
 
     // Duração do vídeo: pelo TikWM ou lida do próprio arquivo MP4.
-    const videoSeconds = mediaData.duration || mp4DurationSeconds(mediaData.buffer);
+    const videoSeconds = mediaData.duration || (isRemote ? 0 : mp4DurationSeconds(mediaData.buffer));
     const isLongVideo = videoSeconds ? videoSeconds >= LONG_VIDEO_SECONDS : mediaSizeMB > 30;
     if (videoSeconds) console.log(`[Video] 🎬 Duração: ${Math.round(videoSeconds)}s${isLongVideo ? ' (vídeo longo)' : ''}`);
 
@@ -1122,7 +1276,13 @@ app.post('/api/recipe/url', async (req, res) => {
 
     let contentParts;
 
-    if (mediaSizeMB > USE_FILE_API_THRESHOLD_MB) {
+    if (isRemote) {
+      console.log(`[Gemini] Vídeo do YouTube — a IA assiste pelo link`);
+      contentParts = [
+        { fileData: { fileUri: mediaData.remoteUri, mimeType: 'video/mp4' } },
+        { text: promptText }
+      ];
+    } else if (mediaSizeMB > USE_FILE_API_THRESHOLD_MB) {
       console.log(`[Gemini] Arquivo grande (${mediaSizeMB.toFixed(1)}MB) — usando File API`);
       const fileRef = await uploadToGeminiFileAPI(mediaData.buffer, mediaData.mimeType, mediaData.type);
       contentParts = [
@@ -1278,22 +1438,23 @@ ${JSON.stringify(recipeData.modo_preparo)}` }] }],
     normalizeRecipe(recipeData);
 
     // Adicionar créditos do autor
-    const author = authorFromUrl(url) || mediaData.author;
+    const author = source.platform === 'tiktok' ? (authorFromUrl(url) || mediaData.author) : mediaData.author;
     if (author) {
-      recipeData.creditos_autor = author.startsWith('@') ? author : `@${author}`;
+      recipeData.creditos_autor = source.platform === 'tiktok' ? (author.startsWith('@') ? author : `@${author}`) : author;
     }
-
-    // Armazenar no cache
-    setCachedRecipe(url, recipeData);
 
     const totalElapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`\n🏁 TOTAL: ${totalElapsed}s (download: ${downloadElapsed}s, gemini: ${geminiElapsed}s)\n`);
 
-    res.json(recipeData);
+    await finishRecipe(res, url, source, recipeData);
 
   } catch (error) {
     console.error('[Error] ❌ Erro ao processar URL:', error.message || error);
     if (error.stack) console.error('[Error] Stack:', error.stack);
+
+    if (error.userMessage && error.errorCode) {
+      return res.status(400).json({ error: error.userMessage, errorCode: error.errorCode });
+    }
 
     let userError = 'Ocorreu um erro interno ao processar a receita. Tente novamente.';
     let errorCode = 'INTERNAL_ERROR';
@@ -1370,6 +1531,55 @@ app.post('/api/recipe/text', async (req, res) => {
     res.status(500).json({ error: 'Falha ao processar o texto e gerar a receita.', details: error.message });
   }
 });
+
+
+// ========================================================================
+// Páginas do site (HTML pronto para o Google e o AdSense) e arquivos do site
+// ========================================================================
+
+app.get('/api/config', (req, res) => {
+  const cfg = pages.config(req);
+  res.json({ adsenseClient: cfg.adsenseClient, slots: {
+    topo: process.env.ADSENSE_SLOT_TOPO || '', meio: process.env.ADSENSE_SLOT_MEIO || '', fim: process.env.ADSENSE_SLOT_FIM || ''
+  } });
+});
+
+const sendHtml = (res, html, status = 200) => {
+  res.status(status).set('Content-Type', 'text/html; charset=utf-8').set('Cache-Control', 'public, max-age=0, s-maxage=300, stale-while-revalidate=86400').send(html);
+};
+
+app.get('/receita/:slug', async (req, res) => {
+  const cfg = pages.config(req);
+  const recipe = await store.getRecipe(String(req.params.slug).toLowerCase());
+  if (!recipe) return sendHtml(res, pages.render404(cfg), 404);
+  sendHtml(res, pages.renderRecipePage(cfg, recipe));
+});
+
+app.get('/receitas', async (req, res) => {
+  const cfg = pages.config(req);
+  const [list, total] = await Promise.all([store.listRecipes({ limit: 100 }), store.countRecipes()]);
+  sendHtml(res, pages.renderRecipesList(cfg, list, total));
+});
+
+app.get('/guias', (req, res) => sendHtml(res, pages.renderGuiasList(pages.config(req))));
+app.get('/guias/:slug', (req, res) => {
+  const cfg = pages.config(req);
+  const guia = pages.GUIAS.find(g => g.slug === req.params.slug);
+  if (!guia) return sendHtml(res, pages.render404(cfg), 404);
+  sendHtml(res, pages.renderGuia(cfg, guia));
+});
+
+for (const nome of ['sobre', 'contato', 'privacidade', 'termos']) {
+  app.get(`/${nome}`, (req, res) => sendHtml(res, pages.staticPage(pages.config(req), nome)));
+}
+
+app.get('/sitemap.xml', async (req, res) => {
+  const cfg = pages.config(req);
+  const list = await store.listRecipes({ limit: 1000 });
+  res.set('Content-Type', 'application/xml; charset=utf-8').set('Cache-Control', 'public, s-maxage=3600').send(pages.renderSitemap(cfg, list));
+});
+app.get('/robots.txt', (req, res) => res.set('Content-Type', 'text/plain; charset=utf-8').send(pages.renderRobots(pages.config(req))));
+app.get('/ads.txt', (req, res) => res.set('Content-Type', 'text/plain; charset=utf-8').send(pages.renderAdsTxt(pages.config(req))));
 
 const PORT = process.env.PORT || 3001;
 if (process.env.NODE_ENV !== 'production') {
